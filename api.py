@@ -1,5 +1,6 @@
 from fastapi import FastAPI, HTTPException
 from rootlens.core import Simulator, Audit, RootLens, SCENARIOS
+from rootlens.gemini_agents import GeminiTeam
 app=FastAPI(title="RootLens AI API",version="1.0")
 sim=Simulator(); audit=Audit(); latest_report=None
 @app.get("/health")
@@ -17,7 +18,7 @@ def incident(incident_id:str): return {"id":incident_id,"status":sim.status(),"m
 @app.post("/api/incidents/{incident_id}/investigate")
 def investigate(incident_id:str):
     global latest_report
-    latest_report=RootLens(sim,audit).investigate()
+    latest_report=RootLens(sim,audit,gemini=GeminiTeam()).investigate()
     return latest_report
 @app.get("/api/investigations/latest")
 def investigation():

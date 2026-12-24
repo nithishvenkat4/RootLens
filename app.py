@@ -1,8 +1,14 @@
-import json, time
+import json, time, os
 import pandas as pd
 import plotly.express as px
 import streamlit as st
 from rootlens.core import Simulator, Audit, RootLens, SERVICES, SCENARIOS
+from rootlens.gemini_agents import GeminiTeam
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except Exception:
+    pass
 
 st.set_page_config(page_title="RootLens AI",page_icon="🔎",layout="wide")
 st.markdown("""
@@ -18,10 +24,26 @@ div[data-testid="stMetric"]{background:#14223a;border:1px solid #2a3d5c;padding:
 if "sim" not in st.session_state:
     st.session_state.sim=Simulator(); st.session_state.audit=Audit(); st.session_state.report=None
 sim=st.session_state.sim; audit=st.session_state.audit
-def run(): st.session_state.report=RootLens(sim,audit).investigate()
+def run():
+    gemini_team=GeminiTeam(api_key=api_key,model=model)
+    st.session_state.report=RootLens(sim,audit,gemini=gemini_team).investigate()
 with st.sidebar:
     st.markdown("## 🔎 ROOTLENS AI")
     page=st.radio("NAVIGATION",["Overview","Live Monitoring","AI Investigation","Incident Simulator","Audit Trail","About"])
+    st.divider()
+    st.markdown("### AI Agent Configuration")
+    env_key=os.getenv("GEMINI_API_KEY","")
+    session_key=st.text_input(
+        "Gemini API key", type="password", value="",
+        placeholder="Paste your Google AI Studio key",
+        help="Kept in this Streamlit session; it is not saved to project files."
+    )
+    api_key=session_key or env_key
+    model=st.text_input("Gemini model",value=os.getenv("GEMINI_MODEL","gemini-2.5-flash"))
+    if api_key:
+        st.success("Gemini key supplied")
+    else:
+        st.info("No key supplied — local fallback will be used.")
     st.divider()
     st.success("READ-ONLY INVESTIGATION")
     auto=st.toggle("Auto-refresh",value=False)
@@ -68,6 +90,10 @@ elif page=="AI Investigation":
         st.markdown("**Leading root cause:** "+r["root_cause"])
         a,b=st.columns(2); a.metric("Evidence confidence",str(r["confidence_score"])+"%"); b.metric("Anomaly observations",len(r["anomalies"]))
         st.caption(r["confidence_note"]); st.progress(r["confidence_score"]/100)
+        if r.get("ai_mode")=="Gemini live agents":
+            st.success("LIVE GEMINI AGENTS ACTIVE")
+        else:
+            st.warning("LOCAL FALLBACK MODE — add a Gemini API key in the sidebar to activate LLM-powered specialist agents.")
         st.markdown("#### Agent execution")
         for s in r["investigation_steps"]: st.success("✓ **"+s["agent"]+"** — "+s["detail"])
         st.markdown("#### Supporting evidence")
@@ -76,6 +102,14 @@ elif page=="AI Investigation":
         if r["contradicting_evidence"]:
             for e in r["contradicting_evidence"]: st.warning(e)
         else: st.caption("No explicit contradiction identified.")
+        st.markdown("#### Live AI specialist analysis")
+        analyses=r.get("ai_agent_analyses",{})
+        if analyses:
+            for agent_key, result in analyses.items():
+                mode=result.get("_mode","unknown")
+                with st.expander(f"{result.get('_agent',agent_key)} · {mode.upper()}"):
+                    st.json({k:v for k,v in result.items() if not k.startswith("_")})
+                    if result.get("_reason"): st.caption(result["_reason"])
         st.markdown("#### Candidate root causes")
         st.dataframe(pd.DataFrame(r["candidate_causes"]),use_container_width=True,hide_index=True)
         st.markdown("#### Recommended next steps — not executed")

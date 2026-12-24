@@ -10,3 +10,10 @@ ROOTLENS AI QUICK START
 
 Demo: Incident Simulator > choose a scenario > Trigger scenario > AI Investigation > Run investigation.
 Reset to normal before next scenario.
+
+OPTIONAL GEMINI LIVE AGENTS
+1. pip install -r requirements.txt
+2. Create a key at https://aistudio.google.com/app/apikey
+3. Paste it in the dashboard sidebar under AI Agent Configuration.
+4. Run an investigation. Gemini-powered specialist analysis will appear.
+No key? The local fallback still works.

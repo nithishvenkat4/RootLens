@@ -70,7 +70,8 @@ class Audit:
     def list(self): return list(self.rows)
 
 class RootLens:
-    def __init__(self,sim,audit): self.sim=sim; self.audit=audit
+    def __init__(self,sim,audit,gemini=None):
+        self.sim=sim; self.audit=audit; self.gemini=gemini
     def investigate(self):
         latest=self.sim.latest()
         self.audit.add("Monitoring Agent","read_latest_snapshot","telemetry",f"{len(latest)} services")
@@ -97,6 +98,26 @@ class RootLens:
         self.audit.add("Correlation Agent","correlate_observations","evidence_bundle","Timestamp and pattern correlation")
         txt=" ".join(x["message"].lower() for x in relevant)
         evt=" ".join(x["message"].lower() for x in events)
+
+        # Each specialist agent receives source-specific evidence and returns a structured analysis.
+        # The raw telemetry/log/event records remain the source of truth; model output cannot add evidence.
+        evidence_ids=[]
+        for idx, finding in enumerate(metric_findings):
+            evidence_ids.append({"id":f"M{idx+1}","source":"metrics","text":finding})
+        for idx, finding in enumerate(relevant):
+            evidence_ids.append({"id":f"L{idx+1}","source":"logs","text":finding["message"],
+                                 "service":finding["service"],"timestamp":finding["timestamp"]})
+        for idx, finding in enumerate(events):
+            evidence_ids.append({"id":f"E{idx+1}","source":"events","text":finding["message"],
+                                 "timestamp":finding["timestamp"]})
+        ai_analyses={}
+        if self.gemini is not None:
+            ai_analyses["metrics"]=self.gemini.metrics_agent({"anomalies":anomalies,"metric_findings":metric_findings})
+            ai_analyses["logs"]=self.gemini.logs_agent({"relevant_logs":relevant[-30:]})
+            ai_analyses["events"]=self.gemini.events_agent({"events":events[-30:]})
+            for key, label in (("metrics","Metrics Investigation Agent"),("logs","Log Investigation Agent"),("events","Event Investigation Agent")):
+                self.audit.add(label,"llm_evidence_interpretation" if ai_analyses[key].get("_mode")=="gemini" else "local_fallback",
+                               "bounded_evidence_bundle",ai_analyses[key].get("_mode","unknown"))
         scores={"Database connection pool exhaustion":0,"Memory pressure / possible memory leak":0,"Application regression associated with recent deployment":0}
         names={a["metric"] for a in anomalies}
         if "db_connections_pct" in names: scores["Database connection pool exhaustion"]+=35
@@ -110,9 +131,35 @@ class RootLens:
         if "error_rate_pct" in names: scores["Application regression associated with recent deployment"]+=25
         if "exception" in txt or "regression" in txt: scores["Application regression associated with recent deployment"]+=35
         ranked=sorted(scores.items(),key=lambda z:z[1],reverse=True)
-        cause,raw=ranked[0]; confidence=min(96,int(raw*(.82 if (anomalies and relevant and events) else .65)))
+        candidate_payload=[{"cause":k,"evidence_score":v} for k,v in ranked]
+        if self.gemini is not None:
+            correlation_input={"anomalies":anomalies,"metric_findings":metric_findings,
+                               "relevant_logs":relevant[-30:],"events":events[-30:]}
+            ai_analyses["correlation"]=self.gemini.correlation_agent(correlation_input)
+            self.audit.add("Cross-source Correlation Agent","llm_cross_source_reasoning" if ai_analyses["correlation"].get("_mode")=="gemini" else "local_fallback",
+                           "bounded_evidence_bundle",ai_analyses["correlation"].get("_mode","unknown"))
+            diagnosis_input={"candidate_causes":candidate_payload,"evidence":evidence_ids,
+                             "anomalies":anomalies,"correlation":ai_analyses["correlation"]}
+            ai_analyses["diagnosis"]=self.gemini.diagnosis_agent(diagnosis_input)
+            self.audit.add("Root Cause Diagnosis Agent","llm_hypothesis_selection" if ai_analyses["diagnosis"].get("_mode")=="gemini" else "local_fallback",
+                           "bounded_evidence_bundle",ai_analyses["diagnosis"].get("_mode","unknown"))
+        cause,raw=ranked[0]
+        if self.gemini is not None and ai_analyses.get("diagnosis",{}).get("_mode")=="gemini":
+            proposed=ai_analyses["diagnosis"].get("selected_cause")
+            allowed={k for k,v in ranked}
+            if proposed in allowed:
+                cause=proposed
+        confidence=min(96,int(scores.get(cause,raw)*(.82 if (anomalies and relevant and events) else .65)))
         evidence=metric_findings+[f'{x["level"]} {x["service"]}: {x["message"]}' for x in relevant[-8:]]
         if cause.startswith("Application") and events: evidence += ["Platform event: "+events[-1]["message"]]
+        if self.gemini is not None:
+            ai_analyses["report"]=self.gemini.reporting_agent({
+                "root_cause":cause,"confidence_score":confidence,"affected_components":
+                ["Database","Checkout","API Gateway"] if cause.startswith("Database") else
+                (["Checkout","API Gateway"] if raw>=25 else []),
+                "supporting_evidence":evidence[:20],"anomalies":anomalies})
+            self.audit.add("Incident Reporting Agent","llm_report_generation" if ai_analyses["report"].get("_mode")=="gemini" else "local_fallback",
+                           "validated_incident_evidence",ai_analyses["report"].get("_mode","unknown"))
         contradictions=[]
         if raw<35: contradictions.append("Evidence is weak; treat the leading hypothesis as uncertain.")
         if len(ranked)>1 and ranked[1][1]>raw-12: contradictions.append("A competing hypothesis has a similar evidence score.")
@@ -127,6 +174,9 @@ class RootLens:
           "confidence_note":"Heuristic evidence-strength score, not a calibrated probability.",
           "affected_components":["Database","Checkout","API Gateway"] if cause.startswith("Database") else (["Checkout","API Gateway"] if raw>=25 else []),
           "anomalies":anomalies,"supporting_evidence":evidence[:25],"contradicting_evidence":contradictions,
+          "evidence_register":evidence_ids,
+          "ai_agent_analyses":ai_analyses,
+          "ai_mode":"Gemini live agents" if self.gemini is not None and any(v.get("_mode")=="gemini" for v in ai_analyses.values()) else "Local fallback",
           "candidate_causes":[{"cause":k,"evidence_score":v} for k,v in ranked],
           "investigation_steps":[{"agent":a,"status":"completed","detail":d} for a,d in [
             ("Monitoring Agent",f"Read {len(latest)} service snapshots."),
