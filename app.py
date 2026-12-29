@@ -32,6 +32,7 @@ from rootlens.core import (
     Simulator,
 )
 from rootlens.gemini_agents import GeminiTeam
+from rootlens.live import DEFAULT_PROBE_URL, LiveTelemetry
 from rootlens.remediation import AGENT_PIPELINE, RemediationOrchestrator
 
 try:
@@ -139,12 +140,21 @@ NAV_PAGES = [
 
 if "sim" not in st.session_state:
     st.session_state.sim = Simulator()
+    st.session_state.live_sim = LiveTelemetry(probe_url=DEFAULT_PROBE_URL)
+    st.session_state.data_source = "Live (psutil + HTTP Probe)"
+    st.session_state.probe_url = DEFAULT_PROBE_URL
     st.session_state.audit = Audit()
     st.session_state.approval_store = ApprovalStore()
     st.session_state.report = None
     st.session_state.approval_package = None
     st.session_state.agent_statuses = {k: "Waiting" for k, _ in AGENT_PIPELINE}
     st.session_state.nav_page = "Command Center"
+if "live_sim" not in st.session_state:
+    st.session_state.live_sim = LiveTelemetry(probe_url=DEFAULT_PROBE_URL)
+if "data_source" not in st.session_state:
+    st.session_state.data_source = "Live (psutil + HTTP Probe)"
+if "probe_url" not in st.session_state:
+    st.session_state.probe_url = DEFAULT_PROBE_URL
 if "approval_store" not in st.session_state:
     st.session_state.approval_store = ApprovalStore()
 if "approval_package" not in st.session_state:
@@ -160,7 +170,8 @@ if st.session_state.get("pending_nav") in NAV_PAGES:
 elif st.session_state.pop("nav_to_investigation", False):
     st.session_state.nav_page = "AI Investigation"
 
-sim: Simulator = st.session_state.sim
+synth_sim: Simulator = st.session_state.sim
+live_sim: LiveTelemetry = st.session_state.live_sim
 audit: Audit = st.session_state.audit
 approval_store: ApprovalStore = st.session_state.approval_store
 
@@ -199,6 +210,34 @@ with st.sidebar:
     else:
         st.markdown('<span class="pill pill-amber">○ LOCAL FALLBACK MODE</span>', unsafe_allow_html=True)
     st.markdown("---")
+    st.markdown('<div class="section-kicker">Data source</div>', unsafe_allow_html=True)
+    data_source = st.radio(
+        "Telemetry source",
+        ["Live (psutil + HTTP Probe)", "Simulator (Fault Scenarios)"],
+        key="data_source",
+        label_visibility="collapsed",
+    )
+    is_live = data_source == "Live (psutil + HTTP Probe)"
+    if is_live:
+        probe_input = st.text_input(
+            "Probe URL",
+            value=st.session_state.probe_url,
+            placeholder="https://example.com/health",
+            help="Read-only HTTP GET probe target for live latency and error rate.",
+        )
+        if probe_input.strip() and probe_input.strip() != live_sim.probe_url:
+            try:
+                live_sim.set_probe_url(probe_input)
+                st.session_state.probe_url = live_sim.probe_url
+                st.session_state.report = None
+                st.session_state.approval_package = None
+            except ValueError as exc:
+                st.error(str(exc))
+        st.markdown('<span class="pill pill-green"><span class="dot"></span> Live psutil + HTTP</span>', unsafe_allow_html=True)
+    else:
+        st.markdown('<span class="pill pill-cyan">○ Simulator active</span>', unsafe_allow_html=True)
+    sim = live_sim if is_live else synth_sim
+    st.markdown("---")
     st.markdown('<div class="section-kicker">Safety boundary</div>', unsafe_allow_html=True)
     st.markdown(
         '<span class="pill pill-amber" style="width:100%;justify-content:center">READ-ONLY MODE</span>',
@@ -206,7 +245,7 @@ with st.sidebar:
     )
     st.caption(f"Execution enabled: `{EXECUTION_ENABLED}`")
     st.caption("No production changes allowed.")
-    st.caption("Synthetic observability stream.")
+    st.caption("Live psutil + HTTP probe." if is_live else "Synthetic observability stream.")
     auto = st.toggle("Auto-refresh telemetry", value=False)
 
 
@@ -344,16 +383,22 @@ if page == "Command Center":
         "Operations overview",
         "Command Center",
         "Live view of service health, Level 1 root cause diagnosis, and Level 2 approval gate status.",
-        "● READ-ONLY SIMULATION",
+        "● LIVE READ-ONLY TELEMETRY" if is_live else "● READ-ONLY SIMULATION",
         "pill-green",
     )
     c = st.columns(5, gap="small")
     with c[0]:
-        kpi("Services monitored", str(len(SERVICES)), "Across the application stack")
+        kpi("Services monitored", str(len(latest)), "Live host & probe" if is_live else "Across the application stack")
     with c[1]:
         kpi("Degraded services", str(degraded), "Current service health")
     with c[2]:
-        kpi("Active scenario", status["scenario"].replace("_", " ").title(), "Synthetic incident state")
+        if is_live:
+            lp = status.get("last_probe", {})
+            sc = lp.get("status_code")
+            probe_label = f"HTTP {sc}" if sc is not None else ("ERR" if lp else "Pending")
+            kpi("Probe status", probe_label, f"{lp.get('latency_ms', 0):.0f} ms live GET" if lp else "Live HTTP probe")
+        else:
+            kpi("Active scenario", status["scenario"].replace("_", " ").title(), "Synthetic incident state")
     with c[3]:
         kpi("Telemetry points", f"{len(hist):,}", "Collected in this session")
     with c[4]:
@@ -369,20 +414,31 @@ if page == "Command Center":
             '<div style="height:12px"></div>',
             unsafe_allow_html=True,
         )
-        cols = st.columns(5, gap="small")
-        for i, svc in enumerate(SERVICES):
+        svc_names = latest["service"].tolist() if not latest.empty else list(SERVICES)
+        cols = st.columns(max(len(svc_names), 1), gap="small")
+        for i, svc in enumerate(svc_names):
             row = latest[latest.service == svc].iloc[0]
             good = bool(row.healthy)
+            if is_live and svc == "Local Host":
+                meta_html = f"CPU&nbsp; {row.cpu_pct:.1f}%<br>MEM&nbsp; {row.memory_pct:.1f}%<br>SRC&nbsp; psutil"
+            elif is_live and svc == "HTTP Endpoint":
+                sc = status.get("last_probe", {}).get("status_code")
+                sc_str = str(sc) if sc is not None else "ERR"
+                meta_html = f"LAT&nbsp; {row.latency_ms:.0f} ms<br>ERR&nbsp; {row.error_rate_pct:.0f}%<br>CODE&nbsp; {sc_str}"
+            else:
+                meta_html = f"CPU&nbsp; {row.cpu_pct:.0f}%<br>MEM&nbsp; {row.memory_pct:.0f}%<br>LAT&nbsp; {row.latency_ms:.0f} ms"
             with cols[i]:
                 st.markdown(
                     f"""
                 <div class="service-card">
                   <div class="service-name">{html.escape(svc)}</div>
                   <div class="service-status {'status-good' if good else 'status-bad'}">{'● Operational' if good else '● Degraded'}</div>
-                  <div class="service-meta">CPU&nbsp; {row.cpu_pct:.0f}%<br>MEM&nbsp; {row.memory_pct:.0f}%<br>LAT&nbsp; {row.latency_ms:.0f} ms</div>
+                  <div class="service-meta">{meta_html}</div>
                 </div>""",
                     unsafe_allow_html=True,
                 )
+        if is_live:
+            st.caption(f"Live probe target: `{live_sim.probe_url}` · DB pool & remote host CPU/RAM are not exposed by HTTP probes.")
     with right:
         st.markdown(
             '<div class="panel"><div class="panel-title">Investigation &amp; approval status</div>'
@@ -433,7 +489,7 @@ if page == "Command Center":
     with b:
         st.markdown(
             '<div class="panel-title">Recent platform events</div>'
-            '<div class="panel-sub">Recorded simulator events</div>',
+            f'<div class="panel-sub">{"Live probe &amp; host events" if is_live else "Recorded simulator events"}</div>',
             unsafe_allow_html=True,
         )
         events = sim.event_list()[-6:][::-1]
@@ -576,48 +632,91 @@ elif page == "AI Investigation":
 
 
 elif page == "Incident Lab":
-    header("Simulation controls", "Incident Lab", "Inject controlled faults into synthetic telemetry only.", "SANDBOX", "pill-cyan")
-    st.warning("Simulator actions change local generated data only. They do not affect external systems.")
-    left, right = st.columns([1, 1], gap="large")
-    with left:
-        st.markdown(
-            '<div class="panel-title">Choose a fault scenario</div>'
-            '<div class="panel-sub">Each scenario creates a recognizable signal for Level 1 &amp; Level 2 agents.</div>'
-            '<div style="height:12px"></div>',
-            unsafe_allow_html=True,
-        )
-        selected = st.selectbox("Scenario", list(SCENARIOS), format_func=lambda x: SCENARIOS[x])
-        descriptions = {
-            "database": "Connection pool saturation, acquisition timeouts and downstream latency across Database, Checkout, and API Gateway.",
-            "memory": "Gradually rising memory utilization and garbage-collection warnings affecting Checkout latency and errors.",
-            "deployment": "A release event followed by unhandled checkout validation exceptions and elevated API Gateway errors.",
-        }
-        st.markdown(f"<div class='evidence'>{html.escape(descriptions.get(selected,''))}</div>", unsafe_allow_html=True)
-        x, y = st.columns(2)
-        with x:
-            if st.button("Inject scenario", type="primary", width="stretch"):
-                sim.trigger(selected)
-                for _ in range(8):
-                    sim.generate()
-                st.session_state.report = None
-                st.session_state.approval_package = None
-                st.session_state.agent_statuses = {k: "Waiting" for k, _ in AGENT_PIPELINE}
+    if is_live:
+        header("Live probe controls", "Incident Lab", "Configure and sample real local host metrics + HTTP probe telemetry.", "LIVE READ-ONLY", "pill-green")
+        st.info("Live mode performs read-only psutil reads and HTTP GET probes only. No external state is modified.")
+        left, right = st.columns([1, 1], gap="large")
+        with left:
+            st.markdown(
+                '<div class="panel-title">HTTP probe target</div>'
+                '<div class="panel-sub">Enter any http:// or https:// URL you want RootLens to monitor live.</div>'
+                '<div style="height:12px"></div>',
+                unsafe_allow_html=True,
+            )
+            url_val = st.text_input("Target URL", value=live_sim.probe_url, key="lab_probe_url")
+            burst_count = st.slider("Samples to collect", min_value=1, max_value=10, value=5)
+            x, y = st.columns(2)
+            with x:
+                if st.button("Apply URL & probe now", type="primary", width="stretch"):
+                    try:
+                        live_sim.set_probe_url(url_val)
+                        st.session_state.probe_url = live_sim.probe_url
+                        with st.spinner(f"Collecting {burst_count} live probe sample(s)..."):
+                            for _ in range(burst_count):
+                                live_sim.generate()
+                        st.session_state.report = None
+                        st.session_state.approval_package = None
+                        st.rerun()
+                    except ValueError as exc:
+                        st.error(str(exc))
+            with y:
+                if st.button("Clear live history", width="stretch"):
+                    live_sim.reset()
+                    st.session_state.report = None
+                    st.session_state.approval_package = None
+                    st.rerun()
+            st.caption("Tip: switch **Data source** in the sidebar to **Simulator (Fault Scenarios)** anytime to demo repeatable database, memory, or deployment faults.")
+        with right:
+            st.markdown('<div class="panel-title">Live probe state</div><div class="panel-sub">Most recent host &amp; HTTP probe status</div>', unsafe_allow_html=True)
+            st.json(status)
+            if st.button("Investigate current live state", width="stretch"):
+                with st.spinner("Running Level 1 agent workflow on live telemetry..."):
+                    run_investigation()
+                st.session_state["pending_nav"] = "AI Investigation"
                 st.rerun()
-        with y:
-            if st.button("Reset environment", width="stretch"):
-                sim.reset()
-                st.session_state.report = None
-                st.session_state.approval_package = None
-                st.session_state.agent_statuses = {k: "Waiting" for k, _ in AGENT_PIPELINE}
+    else:
+        header("Simulation controls", "Incident Lab", "Inject controlled faults into synthetic telemetry only.", "SANDBOX", "pill-cyan")
+        st.warning("Simulator actions change local generated data only. They do not affect external systems.")
+        left, right = st.columns([1, 1], gap="large")
+        with left:
+            st.markdown(
+                '<div class="panel-title">Choose a fault scenario</div>'
+                '<div class="panel-sub">Each scenario creates a recognizable signal for Level 1 &amp; Level 2 agents.</div>'
+                '<div style="height:12px"></div>',
+                unsafe_allow_html=True,
+            )
+            selected = st.selectbox("Scenario", list(SCENARIOS), format_func=lambda x: SCENARIOS[x])
+            descriptions = {
+                "database": "Connection pool saturation, acquisition timeouts and downstream latency across Database, Checkout, and API Gateway.",
+                "memory": "Gradually rising memory utilization and garbage-collection warnings affecting Checkout latency and errors.",
+                "deployment": "A release event followed by unhandled checkout validation exceptions and elevated API Gateway errors.",
+            }
+            st.markdown(f"<div class='evidence'>{html.escape(descriptions.get(selected,''))}</div>", unsafe_allow_html=True)
+            x, y = st.columns(2)
+            with x:
+                if st.button("Inject scenario", type="primary", width="stretch"):
+                    sim.trigger(selected)
+                    for _ in range(8):
+                        sim.generate()
+                    st.session_state.report = None
+                    st.session_state.approval_package = None
+                    st.session_state.agent_statuses = {k: "Waiting" for k, _ in AGENT_PIPELINE}
+                    st.rerun()
+            with y:
+                if st.button("Reset environment", width="stretch"):
+                    sim.reset()
+                    st.session_state.report = None
+                    st.session_state.approval_package = None
+                    st.session_state.agent_statuses = {k: "Waiting" for k, _ in AGENT_PIPELINE}
+                    st.rerun()
+        with right:
+            st.markdown('<div class="panel-title">Environment state</div><div class="panel-sub">Current simulator configuration</div>', unsafe_allow_html=True)
+            st.json(status)
+            if st.button("Investigate current state", width="stretch"):
+                with st.spinner("Running Level 1 agent workflow..."):
+                    run_investigation()
+                st.session_state["pending_nav"] = "AI Investigation"
                 st.rerun()
-    with right:
-        st.markdown('<div class="panel-title">Environment state</div><div class="panel-sub">Current simulator configuration</div>', unsafe_allow_html=True)
-        st.json(status)
-        if st.button("Investigate current state", width="stretch"):
-            with st.spinner("Running Level 1 agent workflow..."):
-                run_investigation()
-            st.session_state["pending_nav"] = "AI Investigation"
-            st.rerun()
 
 
 # ============================================================================
