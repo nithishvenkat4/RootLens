@@ -283,6 +283,8 @@ with st.sidebar:
             st.markdown('<span class="pill pill-green"><span class="dot"></span> Prometheus connected</span>', unsafe_allow_html=True)
         elif prom_sim.connection_state == "partial":
             st.markdown('<span class="pill pill-amber">◐ Prometheus partial</span>', unsafe_allow_html=True)
+        elif not prom_sim.url:
+            st.markdown('<span class="pill pill-amber">○ Prometheus not configured</span>', unsafe_allow_html=True)
         else:
             st.markdown('<span class="pill pill-red">○ Prometheus unavailable</span>', unsafe_allow_html=True)
     else:
@@ -457,6 +459,8 @@ if page == "Command Center":
             cc_badge, cc_cls = "● PROMETHEUS CONNECTED", "pill-green"
         elif p_state == "partial":
             cc_badge, cc_cls = "◐ PROMETHEUS PARTIAL", "pill-amber"
+        elif not status.get("configured"):
+            cc_badge, cc_cls = "○ PROMETHEUS NOT CONFIGURED", "pill-amber"
         else:
             cc_badge, cc_cls = "○ PROMETHEUS UNAVAILABLE", "pill-red"
     else:
@@ -469,10 +473,16 @@ if page == "Command Center":
         cc_cls,
     )
     if is_prom and status.get("connection_state") == "unavailable":
-        st.error(
-            f"Prometheus live monitoring unavailable: {status.get('last_error') or 'PROMETHEUS_URL not configured.'} "
-            "RootLens will NOT silently substitute simulated telemetry."
-        )
+        if not status.get("configured"):
+            st.info(
+                "Prometheus is optional and not configured yet. Enter a read-only `PROMETHEUS_URL` in the sidebar "
+                "(or `.env`) to query live Prometheus metrics. RootLens will NOT silently substitute simulated telemetry."
+            )
+        else:
+            st.error(
+                f"Prometheus live monitoring unavailable: {status.get('last_error') or 'Server unreachable.'} "
+                "RootLens will NOT silently substitute simulated telemetry."
+            )
     elif is_prom and status.get("connection_state") == "partial":
         st.warning(
             f"Prometheus partially available — missing/errored metric(s): {', '.join(status.get('missing_metrics', []))}. "
