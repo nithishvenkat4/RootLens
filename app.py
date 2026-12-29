@@ -33,7 +33,9 @@ from rootlens.core import (
 )
 from rootlens.gemini_agents import GeminiTeam
 from rootlens.live import DEFAULT_PROBE_URL, LiveTelemetry
+from rootlens.prometheus import PrometheusSource
 from rootlens.remediation import AGENT_PIPELINE, RemediationOrchestrator
+from rootlens.storage import RootLensStore
 
 try:
     from dotenv import load_dotenv
@@ -139,24 +141,33 @@ NAV_PAGES = [
 ]
 
 if "sim" not in st.session_state:
+    st.session_state.storage = RootLensStore(os.getenv("DATABASE_PATH", "rootlens.db"))
     st.session_state.sim = Simulator()
     st.session_state.live_sim = LiveTelemetry(probe_url=DEFAULT_PROBE_URL)
+    st.session_state.prom_sim = PrometheusSource()
     st.session_state.data_source = "Live (psutil + HTTP Probe)"
+    st.session_state.last_data_source = "Live (psutil + HTTP Probe)"
     st.session_state.probe_url = DEFAULT_PROBE_URL
-    st.session_state.audit = Audit()
-    st.session_state.approval_store = ApprovalStore()
+    st.session_state.audit = Audit(storage=st.session_state.storage)
+    st.session_state.approval_store = ApprovalStore(storage=st.session_state.storage)
     st.session_state.report = None
     st.session_state.approval_package = None
     st.session_state.agent_statuses = {k: "Waiting" for k, _ in AGENT_PIPELINE}
     st.session_state.nav_page = "Command Center"
+if "storage" not in st.session_state:
+    st.session_state.storage = RootLensStore(os.getenv("DATABASE_PATH", "rootlens.db"))
+if "prom_sim" not in st.session_state:
+    st.session_state.prom_sim = PrometheusSource()
 if "live_sim" not in st.session_state:
     st.session_state.live_sim = LiveTelemetry(probe_url=DEFAULT_PROBE_URL)
 if "data_source" not in st.session_state:
     st.session_state.data_source = "Live (psutil + HTTP Probe)"
+if "last_data_source" not in st.session_state:
+    st.session_state.last_data_source = st.session_state.data_source
 if "probe_url" not in st.session_state:
     st.session_state.probe_url = DEFAULT_PROBE_URL
 if "approval_store" not in st.session_state:
-    st.session_state.approval_store = ApprovalStore()
+    st.session_state.approval_store = ApprovalStore(storage=st.session_state.storage)
 if "approval_package" not in st.session_state:
     st.session_state.approval_package = None
 if "agent_statuses" not in st.session_state:
@@ -170,8 +181,10 @@ if st.session_state.get("pending_nav") in NAV_PAGES:
 elif st.session_state.pop("nav_to_investigation", False):
     st.session_state.nav_page = "AI Investigation"
 
+storage: RootLensStore = st.session_state.storage
 synth_sim: Simulator = st.session_state.sim
 live_sim: LiveTelemetry = st.session_state.live_sim
+prom_sim: PrometheusSource = st.session_state.prom_sim
 audit: Audit = st.session_state.audit
 approval_store: ApprovalStore = st.session_state.approval_store
 
@@ -213,17 +226,38 @@ with st.sidebar:
     st.markdown('<div class="section-kicker">Data source</div>', unsafe_allow_html=True)
     data_source = st.radio(
         "Telemetry source",
-        ["Live (psutil + HTTP Probe)", "Simulator (Fault Scenarios)"],
+        [
+            "Live (psutil + HTTP Probe)",
+            "Prometheus (Read-Only HTTP GET)",
+            "Simulator (Fault Scenarios)",
+        ],
         key="data_source",
         label_visibility="collapsed",
     )
     is_live = data_source == "Live (psutil + HTTP Probe)"
+    is_prom = data_source == "Prometheus (Read-Only HTTP GET)"
+
+    # Invalidate stale incident/package context whenever data source changes
+    if data_source != st.session_state.get("last_data_source"):
+        st.session_state.last_data_source = data_source
+        st.session_state.report = None
+        st.session_state.approval_package = None
+        st.session_state.agent_statuses = {k: "Waiting" for k, _ in AGENT_PIPELINE}
+        audit.add(
+            "Dashboard",
+            "data_source_selected",
+            "sidebar",
+            f"Switched active data source to {data_source}; invalidated prior session report/package.",
+            category="governance",
+            data_source="live" if is_live else ("prometheus" if is_prom else "simulator"),
+        )
+
     if is_live:
         probe_input = st.text_input(
             "Probe URL",
             value=st.session_state.probe_url,
-            placeholder="https://example.com/health",
-            help="Read-only HTTP GET probe target for live latency and error rate.",
+            placeholder="https://www.githubstatus.com/api/v2/status.json",
+            help="SSRF-hardened read-only HTTP GET probe target (public hosts only).",
         )
         if probe_input.strip() and probe_input.strip() != live_sim.probe_url:
             try:
@@ -234,9 +268,24 @@ with st.sidebar:
             except ValueError as exc:
                 st.error(str(exc))
         st.markdown('<span class="pill pill-green"><span class="dot"></span> Live psutil + HTTP</span>', unsafe_allow_html=True)
+    elif is_prom:
+        prom_url = st.text_input(
+            "Prometheus URL",
+            value=prom_sim.url,
+            placeholder="https://prometheus.example.com",
+            help="Read-only Prometheus HTTP API endpoint (GET only). Never silently falls back to simulator.",
+        )
+        if prom_url.strip().rstrip("/") != prom_sim.url:
+            prom_sim.configure(prom_url.strip())
+            st.session_state.report = None
+            st.session_state.approval_package = None
+        if prom_sim.available:
+            st.markdown('<span class="pill pill-green"><span class="dot"></span> Prometheus connected</span>', unsafe_allow_html=True)
+        else:
+            st.markdown('<span class="pill pill-red">○ Prometheus unavailable</span>', unsafe_allow_html=True)
     else:
         st.markdown('<span class="pill pill-cyan">○ Simulator active</span>', unsafe_allow_html=True)
-    sim = live_sim if is_live else synth_sim
+    sim = live_sim if is_live else (prom_sim if is_prom else synth_sim)
     st.markdown("---")
     st.markdown('<div class="section-kicker">Safety boundary</div>', unsafe_allow_html=True)
     st.markdown(
@@ -252,7 +301,7 @@ with st.sidebar:
 # ---- Helpers ----------------------------------------------------------------
 def run_investigation() -> None:
     team = GeminiTeam(api_key=api_key, model=model)
-    st.session_state.report = RootLens(sim, audit, gemini=team).investigate()
+    st.session_state.report = RootLens(sim, audit, gemini=team, storage=storage).investigate()
     # Invalidate active displayed approval package when a brand-new Level 1 diagnosis runs
     st.session_state.approval_package = None
     st.session_state.agent_statuses = {k: "Waiting" for k, _ in AGENT_PIPELINE}
@@ -301,6 +350,21 @@ def kpi(label: str, value: str, foot: str) -> None:
 
 
 def chart(data: pd.DataFrame, metric: str, height: int = 310):
+    if data.empty or metric not in data.columns or data[metric].dropna().empty:
+        fig = go.Figure()
+        fig.add_annotation(
+            text="No live data available for this metric yet.",
+            showarrow=False,
+            font=dict(color="#8fa2b9", size=12),
+        )
+        fig.update_layout(
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
+            height=height,
+            xaxis=dict(visible=False),
+            yaxis=dict(visible=False),
+        )
+        return fig
     fig = px.line(data.tail(240), x="timestamp", y=metric, color="service", template="plotly_dark")
     fig.update_layout(
         paper_bgcolor="rgba(0,0,0,0)",
@@ -370,6 +434,11 @@ sim.generate()
 latest = pd.DataFrame(sim.latest())
 hist = pd.DataFrame(sim.history_list())
 status = sim.status()
+if is_prom and not status.get("available", False):
+    st.error(
+        f"Prometheus live monitoring unavailable: {status.get('last_error') or 'PROMETHEUS_URL not configured.'} "
+        "RootLens will NOT silently substitute simulated telemetry."
+    )
 degraded = int((~latest["healthy"]).sum()) if not latest.empty else 0
 report = st.session_state.report
 pkg = refresh_active_package()
@@ -414,29 +483,36 @@ if page == "Command Center":
             '<div style="height:12px"></div>',
             unsafe_allow_html=True,
         )
-        svc_names = latest["service"].tolist() if not latest.empty else list(SERVICES)
-        cols = st.columns(max(len(svc_names), 1), gap="small")
-        for i, svc in enumerate(svc_names):
-            row = latest[latest.service == svc].iloc[0]
-            good = bool(row.healthy)
-            if is_live and svc == "Local Host":
-                meta_html = f"CPU&nbsp; {row.cpu_pct:.1f}%<br>MEM&nbsp; {row.memory_pct:.1f}%<br>SRC&nbsp; psutil"
-            elif is_live and svc == "HTTP Endpoint":
-                sc = status.get("last_probe", {}).get("status_code")
-                sc_str = str(sc) if sc is not None else "ERR"
-                meta_html = f"LAT&nbsp; {row.latency_ms:.0f} ms<br>ERR&nbsp; {row.error_rate_pct:.0f}%<br>CODE&nbsp; {sc_str}"
-            else:
-                meta_html = f"CPU&nbsp; {row.cpu_pct:.0f}%<br>MEM&nbsp; {row.memory_pct:.0f}%<br>LAT&nbsp; {row.latency_ms:.0f} ms"
-            with cols[i]:
-                st.markdown(
-                    f"""
-                <div class="service-card">
-                  <div class="service-name">{html.escape(svc)}</div>
-                  <div class="service-status {'status-good' if good else 'status-bad'}">{'● Operational' if good else '● Degraded'}</div>
-                  <div class="service-meta">{meta_html}</div>
-                </div>""",
-                    unsafe_allow_html=True,
-                )
+        if latest.empty:
+            st.warning("No telemetry snapshots available from the active data source.")
+        else:
+            svc_names = latest["service"].tolist()
+            cols = st.columns(max(len(svc_names), 1), gap="small")
+            for i, svc in enumerate(svc_names):
+                row = latest[latest.service == svc].iloc[0]
+                good = bool(row.healthy)
+                cpu_s = f"{row.cpu_pct:.1f}%" if pd.notna(row.cpu_pct) else "N/A"
+                mem_s = f"{row.memory_pct:.1f}%" if pd.notna(row.memory_pct) else "N/A"
+                lat_s = f"{row.latency_ms:.0f} ms" if pd.notna(row.latency_ms) else "N/A"
+                err_s = f"{row.error_rate_pct:.0f}%" if pd.notna(row.error_rate_pct) else "N/A"
+                if is_live and svc == "Local Host":
+                    meta_html = f"CPU&nbsp; {cpu_s}<br>MEM&nbsp; {mem_s}<br>SRC&nbsp; psutil"
+                elif is_live and svc == "HTTP Endpoint":
+                    sc = status.get("last_probe", {}).get("status_code")
+                    sc_str = str(sc) if sc is not None else "ERR"
+                    meta_html = f"LAT&nbsp; {lat_s}<br>ERR&nbsp; {err_s}<br>CODE&nbsp; {sc_str}"
+                else:
+                    meta_html = f"CPU&nbsp; {cpu_s}<br>MEM&nbsp; {mem_s}<br>LAT&nbsp; {lat_s}"
+                with cols[i]:
+                    st.markdown(
+                        f"""
+                    <div class="service-card">
+                      <div class="service-name">{html.escape(svc)}</div>
+                      <div class="service-status {'status-good' if good else 'status-bad'}">{'● Operational' if good else '● Degraded'}</div>
+                      <div class="service-meta">{meta_html}</div>
+                    </div>""",
+                        unsafe_allow_html=True,
+                    )
         if is_live:
             st.caption(f"Live probe target: `{live_sim.probe_url}` · DB pool & remote host CPU/RAM are not exposed by HTTP probes.")
     with right:
@@ -825,6 +901,12 @@ elif page == "Remediation Center":
         if pkg:
             rem = pkg["recommended_remediation"]
             comp = pkg.get("package_completeness", {})
+            ver = pkg.get("verification_report", {})
+            if ver:
+                if ver.get("verified"):
+                    st.success(f"Cross-agent verification PASSED ({ver.get('checks_passed')}/{ver.get('total_checks')} checks). Reviewer identity is self-declared/unauthenticated in local demo mode.")
+                else:
+                    st.error(f"Cross-agent verification FAILED: {'; '.join(ver.get('critical_failures', []))}")
             st.markdown("<div style='height:18px'></div>", unsafe_allow_html=True)
             if comp.get("ai_mode") == "Gemini live agents":
                 st.success("Gemini-powered Level 2 specialist agents contributed to this approval package. Stopping at human approval gate.")
@@ -1197,6 +1279,12 @@ elif page == "Approval Center":
         ev = pkg["evidence_summary"]
         conf = pkg["diagnosis_confidence"]
         comp = pkg.get("package_completeness", {})
+        ver = pkg.get("verification_report", {})
+        if ver:
+            if ver.get("verified"):
+                st.success(f"Cross-agent verification PASSED ({ver.get('checks_passed')}/{ver.get('total_checks')} checks). Reviewer identity is self-declared/unauthenticated in local demo mode.")
+            else:
+                st.error(f"Cross-agent verification FAILED: {'; '.join(ver.get('critical_failures', []))}")
 
         # Top KPIs
         k1, k2, k3, k4 = st.columns(4)
@@ -1391,7 +1479,12 @@ elif page == "Audit Trail":
         "READ-ONLY AUDIT",
         "pill-green",
     )
-    st.caption("All entries verify read_only=True. No production execution operation exists in RootLens AI.")
+    st.caption("All entries verify read_only=True. SHA-256 hash-chained locally in SQLite (tamper-evident, NOT externally immutable).")
+    chain_status = audit.verify_chain()
+    if chain_status.get("valid"):
+        st.success(f"Audit hash chain verified ({chain_status.get('checked', 0)} event(s)).")
+    else:
+        st.error(f"Audit hash chain integrity issue: {chain_status.get('reason')} at index {chain_status.get('broken_at_index')}")
     rows = audit.list()
     if rows:
         flt = st.selectbox(

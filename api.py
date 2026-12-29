@@ -1,18 +1,22 @@
 """RootLens AI FastAPI backend (Level 1 + Level 2, READ-ONLY).
 
-NOTE: All incident reports, approval packages, and audit logs are stored in
-in-memory Python objects for this hackathon prototype. Data resets on restart.
+Shared SQLite persistence with Streamlit via DATABASE_PATH (default: rootlens.db).
 
 SAFETY BOUNDARY:
 - EXECUTION_ENABLED is permanently False.
 - No endpoints exist to apply fixes, restart services, deploy code, execute
   rollback, or update production infrastructure.
-- The decision endpoint records a human decision ONLY.
+- The decision endpoint records a human decision ONLY (reviewer identity is
+  self-declared and unauthenticated in local demo mode).
 """
 
 from __future__ import annotations
 
+import os
+from typing import Any
+
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
@@ -26,25 +30,45 @@ from rootlens.approval import (
 )
 from rootlens.core import Audit, RootLens, SCENARIOS, SERVICES, Simulator
 from rootlens.gemini_agents import GeminiTeam
+from rootlens.live import DEFAULT_PROBE_URL, LiveTelemetry
+from rootlens.prometheus import PrometheusSource
 from rootlens.remediation import RemediationOrchestrator
+from rootlens.storage import RootLensStore
 
 app = FastAPI(
     title="RootLens AI API",
-    version="2.0",
+    version="2.1",
     description=(
         "Autonomous Incident Detection, Root Cause Intelligence and Safe Remediation Planning API. "
         "READ-ONLY MODE: execution_enabled is permanently False. "
-        "All persistence (telemetry, incident reports, approval packages, audit trail) is in-memory "
-        "for this prototype and resets when the server restarts."
+        "Persistence uses shared SQLite storage (DATABASE_PATH); API keys are never stored."
     ),
 )
 
+_allowed_origins = [
+    o.strip()
+    for o in os.getenv(
+        "CORS_ALLOWED_ORIGINS",
+        "http://localhost:8501,http://127.0.0.1:8501",
+    ).split(",")
+    if o.strip()
+]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_allowed_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
+)
+
+storage = RootLensStore(os.getenv("DATABASE_PATH", "rootlens.db"))
 sim = Simulator()
-audit = Audit()
-approval_store = ApprovalStore()
-incident_reports: dict[str, dict] = {}
-latest_report: dict | None = None
-latest_remediation_package: dict | None = None
+prom = PrometheusSource()
+audit = Audit(storage=storage)
+approval_store = ApprovalStore(storage=storage)
+incident_reports: dict[str, dict[str, Any]] = {}
+latest_report: dict[str, Any] | None = None
+latest_remediation_package: dict[str, Any] | None = None
 
 
 class HumanDecisionRequest(BaseModel):
@@ -56,17 +80,39 @@ class HumanDecisionRequest(BaseModel):
     notes: str = Field(default="", max_length=2000)
 
 
+class HealthResponse(BaseModel):
+    status: str
+    project: str
+    version: str
+    read_only: bool
+    execution_enabled: bool
+    persistence: str
+    database_path: str
+    auth_mode: str
+
+
 # ---- Existing Level 1 Endpoints (preserved) --------------------------------
 
-@app.get("/health")
+@app.get("/health", response_model=HealthResponse)
 def health():
     return {
         "status": "ok",
         "project": "RootLens AI",
-        "version": "2.0",
+        "version": "2.1",
         "read_only": True,
         "execution_enabled": EXECUTION_ENABLED,
-        "persistence": "in-memory prototype",
+        "persistence": "sqlite",
+        "database_path": storage.db_path,
+        "auth_mode": "local_demo_unauthenticated",
+    }
+
+
+@app.get("/api/sources/status")
+def sources_status():
+    return {
+        "simulator": sim.status(),
+        "prometheus": prom.status(),
+        "live_probe_default": DEFAULT_PROBE_URL,
     }
 
 
@@ -87,18 +133,24 @@ def services():
 
 @app.get("/api/incidents")
 def incidents():
+    persisted = storage.list_incidents(limit=50)
+    if persisted:
+        return persisted
     return [{"id": "SIM-" + sim.status()["scenario"], **sim.status()}]
 
 
 @app.get("/api/incidents/{incident_id}")
 def incident(incident_id: str):
+    stored = storage.get_incident(incident_id)
+    if stored is not None:
+        return stored
     return {"id": incident_id, "status": sim.status(), "metrics": sim.latest()}
 
 
 @app.post("/api/incidents/{incident_id}/investigate")
 def investigate(incident_id: str):
     global latest_report
-    report = RootLens(sim, audit, gemini=GeminiTeam()).investigate()
+    report = RootLens(sim, audit, gemini=GeminiTeam(), storage=storage).investigate()
     latest_report = report
     incident_reports[report["incident_id"]] = report
     return report
@@ -106,14 +158,22 @@ def investigate(incident_id: str):
 
 @app.get("/api/investigations/latest")
 def investigation():
-    if latest_report is None:
+    if latest_report is not None:
+        return latest_report
+    persisted = storage.latest_incident()
+    if persisted is None:
         raise HTTPException(404, "No investigation yet")
-    return latest_report
+    return persisted
 
 
 @app.get("/api/audit")
 def get_audit():
     return audit.list()
+
+
+@app.get("/api/audit/verify")
+def verify_audit():
+    return audit.verify_chain()
 
 
 @app.get("/api/simulator/status")
@@ -139,21 +199,24 @@ def reset():
 
 @app.get("/api/reports/latest")
 def report():
-    if latest_report is None:
+    if latest_report is not None:
+        return latest_report
+    persisted = storage.latest_incident()
+    if persisted is None:
         raise HTTPException(404, "No report yet")
-    return latest_report
+    return persisted
 
 
-# ---- New Level 2 Endpoints (READ-ONLY / RECOMMENDATION ONLY) ---------------
+# ---- Level 2 Endpoints (READ-ONLY / RECOMMENDATION ONLY) -------------------
 
 @app.post("/api/incidents/{incident_id}/remediation-plan")
 def generate_remediation_plan(incident_id: str):
-    """Run all 6 Level 2 specialist agents for a completed Level 1 incident report.
+    """Run all 6 Level 2 specialist agents + verifier for a completed Level 1 report.
 
     Always stops at PENDING_HUMAN_APPROVAL with execution_enabled=False.
     """
     global latest_remediation_package
-    target = incident_reports.get(incident_id)
+    target = incident_reports.get(incident_id) or storage.get_incident(incident_id)
     if target is None:
         if latest_report is not None and latest_report.get("incident_id") == incident_id:
             target = latest_report

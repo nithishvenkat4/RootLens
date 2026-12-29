@@ -18,6 +18,7 @@ from xml.sax.saxutils import escape as xml_escape
 
 from rootlens.core import Audit
 from rootlens.gemini_agents import redact_secret
+from rootlens.storage import RootLensStore
 
 EXECUTION_ENABLED = False
 VALID_APPROVAL_STATUSES = (
@@ -34,10 +35,11 @@ DECISION_STATUSES = (
 
 
 class ApprovalStore:
-    """Thread-safe in-memory store for Level 2 approval packages (prototype persistence)."""
+    """Thread-safe store for Level 2 approval packages (optional SQLite persistence)."""
 
-    def __init__(self):
+    def __init__(self, storage: RootLensStore | None = None):
         self._lock = threading.RLock()
+        self.storage = storage
         self._packages: dict[str, dict[str, Any]] = {}
         self._latest_id: str | None = None
 
@@ -49,23 +51,37 @@ class ApprovalStore:
             stored = dict(package)
             stored["execution_enabled"] = False
             stored["read_only_verified"] = True
+            if self.storage is not None:
+                stored = self.storage.save_package(stored)
             self._packages[pkg_id] = stored
             self._latest_id = pkg_id
             return stored
 
     def get(self, package_id: str) -> dict[str, Any] | None:
+        if self.storage is not None:
+            return self.storage.get_package(package_id)
         with self._lock:
             pkg = self._packages.get(package_id)
             return dict(pkg) if pkg is not None else None
 
-    def latest(self) -> dict[str, Any] | None:
+    def latest(self, data_source: str | None = None) -> dict[str, Any] | None:
+        if self.storage is not None:
+            return self.storage.latest_package(data_source=data_source)
         with self._lock:
+            if data_source:
+                matching = [
+                    v for v in self._packages.values()
+                    if v.get("data_source") == data_source
+                ]
+                return dict(matching[-1]) if matching else None
             if self._latest_id is None:
                 return None
             pkg = self._packages.get(self._latest_id)
             return dict(pkg) if pkg is not None else None
 
     def list_all(self) -> list[dict[str, Any]]:
+        if self.storage is not None:
+            return self.storage.list_packages()
         with self._lock:
             return [dict(v) for v in self._packages.values()]
 
@@ -88,16 +104,23 @@ class ApprovalStore:
         timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
         with self._lock:
-            pkg = self._packages.get(package_id)
+            pkg = self.get(package_id)
             if pkg is None:
                 raise KeyError(f"Approval package '{package_id}' not found.")
+            previous_status = str(pkg.get("approval_status", "PENDING_HUMAN_APPROVAL"))
             entry = {
                 "timestamp": timestamp,
+                "previous_status": previous_status,
+                "new_status": norm_decision,
                 "decision": norm_decision,
                 "reviewer": clean_reviewer,
+                "reviewer_auth_status": "self_declared_unauthenticated",
                 "notes": clean_notes,
                 "execution_triggered": False,
-                "note": "Human decision recorded only. NO production change applied by RootLens AI.",
+                "note": (
+                    "Human decision recorded only (reviewer identity is self-declared/unauthenticated). "
+                    "NO production change applied by RootLens AI."
+                ),
             }
             history = list(pkg.get("decision_history", []))
             history.append(entry)
@@ -107,18 +130,35 @@ class ApprovalStore:
             pkg["execution_enabled"] = False
             pkg["read_only_verified"] = True
 
+            if self.storage is not None:
+                self.storage.save_package(pkg)
+                self.storage.record_decision_row(
+                    approval_package_id=package_id,
+                    incident_id=str(pkg.get("incident_id", "")),
+                    timestamp=timestamp,
+                    previous_status=previous_status,
+                    new_status=norm_decision,
+                    reviewer=clean_reviewer,
+                    reviewer_auth_status="self_declared_unauthenticated",
+                    notes=clean_notes,
+                )
+            self._packages[package_id] = pkg
+
             if audit is not None:
                 audit.add(
                     "Human Approval Gate",
                     "human_decision_recorded",
                     "approval_package",
                     (
-                        f"package={package_id} decision={norm_decision} reviewer={clean_reviewer} "
-                        f"execution_enabled=False no_production_changes=True"
+                        f"package={package_id} previous={previous_status} new={norm_decision} "
+                        f"reviewer={clean_reviewer} (self-declared/unauthenticated) "
+                        f"execution_triggered=False execution_enabled=False"
                         + (f" notes={clean_notes[:180]}" if clean_notes else "")
                     ),
                     incident_id=str(pkg.get("incident_id", "")),
+                    package_id=package_id,
                     category="decision",
+                    data_source=str(pkg.get("data_source", "")),
                 )
             return dict(pkg)
 

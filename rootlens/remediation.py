@@ -16,6 +16,7 @@ from rootlens.remediation_agents import (
     INITIAL_APPROVAL_STATUS,
     Level2SpecialistAgents,
 )
+from rootlens.verification import verify_approval_package
 
 ProgressCallback = Callable[[str, str, str, str], None]
 
@@ -182,6 +183,31 @@ class RemediationOrchestrator:
         package["approval_status"] = INITIAL_APPROVAL_STATUS
         package["execution_enabled"] = False
         package["read_only_verified"] = True
+        package["data_source"] = str(inc.get("data_source", "simulator"))
+        package["source_identity"] = str(inc.get("source_identity", package["data_source"]))
+
+        # Cross-agent deterministic verification before finalizing package
+        verification = verify_approval_package(inc, package)
+        package["verification_report"] = verification
+        if not verification["verified"]:
+            package.setdefault("package_completeness", {})["complete"] = False
+            missing_list = list(package["package_completeness"].get("missing_sections", []))
+            missing_list.extend(verification["critical_failures"])
+            package["package_completeness"]["missing_sections"] = missing_list
+
+        self.audit.add(
+            "Cross-Agent Verifier",
+            "verification_completed",
+            "approval_package",
+            (
+                f"verified={verification['verified']} "
+                f"passed={verification['checks_passed']}/{verification['total_checks']}"
+            ),
+            incident_id=inc_id,
+            package_id=str(package.get("approval_package_id", "")),
+            category="governance",
+            data_source=package["data_source"],
+        )
 
         pkg_state = "Completed" if package.get("_mode") == "gemini" else "Fallback"
         if not package.get("package_completeness", {}).get("complete", False):
