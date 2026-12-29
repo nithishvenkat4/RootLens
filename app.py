@@ -296,7 +296,11 @@ with st.sidebar:
     )
     st.caption(f"Execution enabled: `{EXECUTION_ENABLED}`")
     st.caption("No production changes allowed.")
-    st.caption("Live psutil + HTTP probe." if is_live else "Synthetic observability stream.")
+    st.caption(
+        "Live psutil + HTTP probe."
+        if is_live
+        else ("Prometheus HTTP GET." if is_prom else "Synthetic observability stream.")
+    )
     auto = st.toggle("Auto-refresh telemetry", value=False)
 
 
@@ -436,16 +440,6 @@ sim.generate()
 latest = pd.DataFrame(sim.latest())
 hist = pd.DataFrame(sim.history_list())
 status = sim.status()
-if is_prom and status.get("connection_state") == "unavailable":
-    st.error(
-        f"Prometheus live monitoring unavailable: {status.get('last_error') or 'PROMETHEUS_URL not configured.'} "
-        "RootLens will NOT silently substitute simulated telemetry."
-    )
-elif is_prom and status.get("connection_state") == "partial":
-    st.warning(
-        f"Prometheus partially available — missing/errored metric(s): {', '.join(status.get('missing_metrics', []))}. "
-        "Missing metrics are shown as N/A (never treated as zero)."
-    )
 degraded = int((~latest["healthy"]).sum()) if not latest.empty else 0
 report = st.session_state.report
 pkg = refresh_active_package()
@@ -455,16 +449,38 @@ pkg = refresh_active_package()
 # ============================================================================
 
 if page == "Command Center":
+    if is_live:
+        cc_badge, cc_cls = "● LIVE READ-ONLY TELEMETRY", "pill-green"
+    elif is_prom:
+        p_state = status.get("connection_state", "unavailable")
+        if p_state == "connected":
+            cc_badge, cc_cls = "● PROMETHEUS CONNECTED", "pill-green"
+        elif p_state == "partial":
+            cc_badge, cc_cls = "◐ PROMETHEUS PARTIAL", "pill-amber"
+        else:
+            cc_badge, cc_cls = "○ PROMETHEUS UNAVAILABLE", "pill-red"
+    else:
+        cc_badge, cc_cls = "● READ-ONLY SIMULATION", "pill-cyan"
     header(
         "Operations overview",
         "Command Center",
         "Live view of service health, Level 1 root cause diagnosis, and Level 2 approval gate status.",
-        "● LIVE READ-ONLY TELEMETRY" if is_live else "● READ-ONLY SIMULATION",
-        "pill-green",
+        cc_badge,
+        cc_cls,
     )
+    if is_prom and status.get("connection_state") == "unavailable":
+        st.error(
+            f"Prometheus live monitoring unavailable: {status.get('last_error') or 'PROMETHEUS_URL not configured.'} "
+            "RootLens will NOT silently substitute simulated telemetry."
+        )
+    elif is_prom and status.get("connection_state") == "partial":
+        st.warning(
+            f"Prometheus partially available — missing/errored metric(s): {', '.join(status.get('missing_metrics', []))}. "
+            "Missing metrics are shown as N/A (never treated as zero)."
+        )
     c = st.columns(5, gap="small")
     with c[0]:
-        kpi("Services monitored", str(len(latest)), "Live host & probe" if is_live else "Across the application stack")
+        kpi("Services monitored", str(len(latest)), "Live host & probe" if is_live else ("Prometheus targets" if is_prom else "Across the application stack"))
     with c[1]:
         kpi("Degraded services", str(degraded), "Current service health")
     with c[2]:
@@ -473,13 +489,15 @@ if page == "Command Center":
             sc = lp.get("status_code")
             probe_label = f"HTTP {sc}" if sc is not None else ("ERR" if lp else "Pending")
             kpi("Probe status", probe_label, f"{lp.get('latency_ms', 0):.0f} ms live GET" if lp else "Live HTTP probe")
+        elif is_prom:
+            kpi("Prometheus state", status.get("connection_state", "unavailable").title(), "Read-only HTTP GET")
         else:
             kpi("Active scenario", status["scenario"].replace("_", " ").title(), "Synthetic incident state")
     with c[3]:
         kpi("Telemetry points", f"{len(hist):,}", "Collected in this session")
     with c[4]:
         ap_label = human_status_label(pkg["approval_status"]) if pkg else "None yet"
-        kpi("Approval gate", ap_label[:16], "execution_enabled = False")
+        kpi("Approval gate", ap_label, "execution_enabled = False")
 
     st.markdown("<div style='height:18px'></div>", unsafe_allow_html=True)
     left, right = st.columns([1.55, 1], gap="large")
@@ -570,9 +588,10 @@ if page == "Command Center":
         )
         st.plotly_chart(chart(hist, "latency_ms", 300), width="stretch", config={"displayModeBar": False})
     with b:
+        events_sub = "Live probe &amp; host events" if is_live else ("Prometheus source events" if is_prom else "Recorded simulator events")
         st.markdown(
             '<div class="panel-title">Recent platform events</div>'
-            f'<div class="panel-sub">{"Live probe &amp; host events" if is_live else "Recorded simulator events"}</div>',
+            f'<div class="panel-sub">{events_sub}</div>',
             unsafe_allow_html=True,
         )
         events = sim.event_list()[-6:][::-1]
@@ -1054,7 +1073,7 @@ elif page == "Risk & Impact":
                 paper_bgcolor="rgba(0,0,0,0)",
                 font=dict(color="#9eb0c5", family="DM Sans"),
                 height=250,
-                margin=dict(l=20, r=20, t=24, b=10),
+                margin=dict(l=34, r=34, t=24, b=10),
             )
             st.plotly_chart(fig_g, width="stretch", config={"displayModeBar": False})
             st.markdown(f"<div class='evidence-warn'><b>Mitigation strategy:</b> {html.escape(risk.get('mitigation_strategy',''))}</div>", unsafe_allow_html=True)
@@ -1298,7 +1317,7 @@ elif page == "Approval Center":
         with k1:
             kpi("Approval package", pkg["approval_package_id"][-14:], pkg["approval_package_id"])
         with k2:
-            kpi("Status", human_status_label(pkg["approval_status"])[:16], pkg["approval_status"])
+            kpi("Status", human_status_label(pkg["approval_status"]), pkg["approval_status"])
         with k3:
             kpi("Risk level", str(risk.get("risk_level")), f"Score: {risk.get('risk_score')}/100 (heuristic)")
         with k4:
@@ -1548,7 +1567,7 @@ else:
 - **No Production Changes:** Zero shell execution, deployment, restart, SQL update, or infrastructure mutation tools exist.
 - **Approval Does Not Execute:** Approving a package records a human decision for external review only.
 - **No Fabricated Facts:** Risk scores and confidence are heuristics; no financial losses, customer counts, or unverified configs are invented.
-- **In-Memory Prototype:** Telemetry, reports, approval packages, and audit logs live in memory for this demo session.
+- **Shared SQLite Persistence:** Incidents, evidence, approval packages, decisions, and SHA-256 hash-chained audit logs persist in `rootlens.db` (shared with FastAPI).
 - **Local Fallback:** Full Level 1 + Level 2 workflow runs deterministically even without a Gemini API key.
 """
         )
