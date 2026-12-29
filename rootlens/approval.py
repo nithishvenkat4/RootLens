@@ -12,6 +12,7 @@ from __future__ import annotations
 import io
 import json
 import threading
+import uuid
 from datetime import datetime, timezone
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
@@ -32,6 +33,27 @@ DECISION_STATUSES = (
     "REJECTED",
     "REQUIRES_REVIEW",
 )
+ALLOWED_TRANSITIONS: dict[str, tuple[str, ...]] = {
+    "PENDING_HUMAN_APPROVAL": (
+        "APPROVED_FOR_EXTERNAL_REVIEW",
+        "REQUIRES_REVIEW",
+        "REJECTED",
+    ),
+    "REQUIRES_REVIEW": (
+        "APPROVED_FOR_EXTERNAL_REVIEW",
+        "REQUIRES_REVIEW",
+        "REJECTED",
+    ),
+    "APPROVED_FOR_EXTERNAL_REVIEW": (
+        "APPROVED_FOR_EXTERNAL_REVIEW",
+        "REQUIRES_REVIEW",
+        "REJECTED",
+    ),
+    "REJECTED": (
+        "REQUIRES_REVIEW",
+        "REJECTED",
+    ),
+}
 
 
 class ApprovalStore:
@@ -108,6 +130,12 @@ class ApprovalStore:
             if pkg is None:
                 raise KeyError(f"Approval package '{package_id}' not found.")
             previous_status = str(pkg.get("approval_status", "PENDING_HUMAN_APPROVAL"))
+            allowed_next = ALLOWED_TRANSITIONS.get(previous_status, DECISION_STATUSES)
+            if norm_decision not in allowed_next:
+                raise ValueError(
+                    f"Invalid transition from '{previous_status}' to '{norm_decision}'. "
+                    f"Allowed next state(s): {', '.join(allowed_next)}."
+                )
             entry = {
                 "timestamp": timestamp,
                 "previous_status": previous_status,
@@ -130,36 +158,39 @@ class ApprovalStore:
             pkg["execution_enabled"] = False
             pkg["read_only_verified"] = True
 
+            audit_detail = (
+                f"package={package_id} previous={previous_status} new={norm_decision} "
+                f"reviewer={clean_reviewer} (self-declared/unauthenticated) "
+                f"execution_triggered=False execution_enabled=False"
+                + (f" notes={clean_notes[:180]}" if clean_notes else "")
+            )
             if self.storage is not None:
-                self.storage.save_package(pkg)
-                self.storage.record_decision_row(
-                    approval_package_id=package_id,
-                    incident_id=str(pkg.get("incident_id", "")),
-                    timestamp=timestamp,
+                audit_evt_id = "EVT-" + uuid.uuid4().hex[:12].upper() if audit is not None else None
+                pkg, audit_rec = self.storage.record_decision_atomic(
+                    package=pkg,
                     previous_status=previous_status,
                     new_status=norm_decision,
                     reviewer=clean_reviewer,
                     reviewer_auth_status="self_declared_unauthenticated",
                     notes=clean_notes,
+                    timestamp=timestamp,
+                    audit_event_id=audit_evt_id,
+                    audit_detail=audit_detail,
                 )
-            self._packages[package_id] = pkg
-
-            if audit is not None:
+                if audit is not None and audit_rec is not None:
+                    audit.rows.append(audit_rec)
+            elif audit is not None:
                 audit.add(
                     "Human Approval Gate",
                     "human_decision_recorded",
                     "approval_package",
-                    (
-                        f"package={package_id} previous={previous_status} new={norm_decision} "
-                        f"reviewer={clean_reviewer} (self-declared/unauthenticated) "
-                        f"execution_triggered=False execution_enabled=False"
-                        + (f" notes={clean_notes[:180]}" if clean_notes else "")
-                    ),
+                    audit_detail,
                     incident_id=str(pkg.get("incident_id", "")),
                     package_id=package_id,
                     category="decision",
                     data_source=str(pkg.get("data_source", "")),
                 )
+            self._packages[package_id] = pkg
             return dict(pkg)
 
 

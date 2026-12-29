@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 from rootlens.approval import ApprovalStore
 from rootlens.core import Audit
+from rootlens.evidence import extract_evidence_ids
 from rootlens.gemini_agents import GeminiTeam
 from rootlens.remediation_agents import (
     EXECUTION_ENABLED,
@@ -87,8 +88,8 @@ class RemediationOrchestrator:
             category="governance",
         )
 
-        # Log evidence bundle traceability
-        ev_refs = [str(e.get("id")) for e in inc.get("evidence_register", []) if isinstance(e, dict) and e.get("id")]
+        # Log evidence bundle traceability via canonical evidence ID resolver
+        ev_refs = extract_evidence_ids(inc)
         self.audit.add(
             "Level 2 Orchestrator",
             "evidence_bundle_loaded",

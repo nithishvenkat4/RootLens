@@ -150,7 +150,25 @@ def incident(incident_id: str):
 @app.post("/api/incidents/{incident_id}/investigate")
 def investigate(incident_id: str):
     global latest_report
+    active_scenario = sim.status()["scenario"]
+    if incident_id.startswith("SIM-"):
+        requested_scenario = incident_id[len("SIM-"):]
+        if requested_scenario != active_scenario:
+            raise HTTPException(
+                409,
+                f"Incident context mismatch: requested '{incident_id}', "
+                f"but simulator is currently in scenario '{active_scenario}'. "
+                "Trigger the matching scenario before investigating.",
+            )
+    existing = storage.get_incident(incident_id)
+    if existing is not None and existing.get("data_source") != sim.data_source:
+        raise HTTPException(
+            409,
+            f"Data source mismatch: incident '{incident_id}' belongs to "
+            f"'{existing.get('data_source')}', not '{sim.data_source}'.",
+        )
     report = RootLens(sim, audit, gemini=GeminiTeam(), storage=storage).investigate()
+    report["requested_incident_id"] = incident_id
     latest_report = report
     incident_reports[report["incident_id"]] = report
     return report
@@ -240,16 +258,16 @@ def generate_remediation_plan(incident_id: str):
 
 
 @app.get("/api/remediation/latest")
-def remediation_latest():
-    pkg = approval_store.latest()
+def remediation_latest(data_source: str | None = None):
+    pkg = approval_store.latest(data_source=data_source)
     if pkg is None:
         raise HTTPException(404, "No remediation plan generated yet")
     return pkg
 
 
 @app.get("/api/approval/latest")
-def approval_latest():
-    pkg = approval_store.latest()
+def approval_latest(data_source: str | None = None):
+    pkg = approval_store.latest(data_source=data_source)
     if pkg is None:
         raise HTTPException(404, "No approval package generated yet")
     return pkg

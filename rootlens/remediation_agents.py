@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from rootlens.core import SERVICE_BUSINESS_FUNCTIONS, SERVICE_DEPENDENCIES
+from rootlens.evidence import extract_evidence_ids
 from rootlens.gemini_agents import GeminiTeam, redact_secret
 
 EXECUTION_ENABLED = False
@@ -41,11 +42,7 @@ def _classify_scenario(root_cause: str) -> str:
 
 
 def _allowed_evidence_ids(incident: dict[str, Any]) -> list[str]:
-    return [
-        str(item["id"])
-        for item in incident.get("evidence_register", [])
-        if isinstance(item, dict) and item.get("id")
-    ]
+    return extract_evidence_ids(incident)
 
 
 def _filter_evidence_refs(refs: Any, allowed: list[str], fallback: list[str]) -> list[str]:

@@ -408,6 +408,132 @@ class RootLensStore:
                 )
                 conn.commit()
 
+    def record_decision_atomic(
+        self,
+        *,
+        package: dict[str, Any],
+        previous_status: str,
+        new_status: str,
+        reviewer: str,
+        reviewer_auth_status: str,
+        notes: str,
+        timestamp: str,
+        audit_event_id: str | None = None,
+        audit_detail: str = "",
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Atomically persist updated package, decision record, and hash-chained audit entry."""
+        if package.get("execution_enabled") is not False:
+            raise ValueError("Safety violation: execution_enabled must always remain False.")
+        pkg_id = str(package["approval_package_id"])
+        inc_id = str(package.get("incident_id", ""))
+        data_source = str(
+            package.get("data_source")
+            or package.get("incident_summary", {}).get("data_source")
+            or "unknown"
+        )
+        risk_level = str(package.get("risk_assessment", {}).get("risk_level", "Medium"))
+        complete = 1 if package.get("package_completeness", {}).get("complete", False) else 0
+        stored = dict(package)
+        stored["execution_enabled"] = False
+        stored["read_only_verified"] = True
+        payload = json.dumps(stored, ensure_ascii=False, default=str)
+
+        with self._lock:
+            with self._connect() as conn:
+                existing = conn.execute(
+                    "SELECT created_at FROM approval_packages WHERE approval_package_id = ?",
+                    (pkg_id,),
+                ).fetchone()
+                created_at = existing["created_at"] if existing else timestamp
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO approval_packages (
+                        approval_package_id, incident_id, data_source, approval_status,
+                        risk_level, package_complete, execution_enabled,
+                        package_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                    """,
+                    (
+                        pkg_id,
+                        inc_id,
+                        data_source,
+                        new_status,
+                        risk_level,
+                        complete,
+                        payload,
+                        created_at,
+                        timestamp,
+                    ),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO approval_decisions (
+                        approval_package_id, incident_id, timestamp,
+                        previous_status, new_status, reviewer,
+                        reviewer_auth_status, notes, execution_triggered
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+                    """,
+                    (
+                        pkg_id,
+                        inc_id,
+                        timestamp,
+                        previous_status,
+                        new_status,
+                        reviewer,
+                        reviewer_auth_status,
+                        notes,
+                    ),
+                )
+                audit_record = None
+                if audit_event_id:
+                    prev_row = conn.execute(
+                        "SELECT entry_hash FROM audit_events ORDER BY seq DESC LIMIT 1"
+                    ).fetchone()
+                    prev_hash = str(prev_row["entry_hash"]) if prev_row else "GENESIS"
+                    audit_record = {
+                        "event_id": audit_event_id,
+                        "timestamp": timestamp,
+                        "incident_id": inc_id,
+                        "package_id": pkg_id,
+                        "agent": "Human Approval Gate",
+                        "operation": "human_decision_recorded",
+                        "source": "approval_package",
+                        "data_source": data_source,
+                        "detail": audit_detail,
+                        "category": "decision",
+                        "read_only": True,
+                        "execution_enabled": False,
+                    }
+                    entry_hash = compute_audit_hash(prev_hash, audit_record)
+                    audit_record["prev_hash"] = prev_hash
+                    audit_record["entry_hash"] = entry_hash
+                    conn.execute(
+                        """
+                        INSERT INTO audit_events (
+                            event_id, timestamp, incident_id, package_id,
+                            agent, operation, source, data_source,
+                            detail, category, read_only, execution_enabled,
+                            prev_hash, entry_hash
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?)
+                        """,
+                        (
+                            audit_event_id,
+                            timestamp,
+                            inc_id,
+                            pkg_id,
+                            "Human Approval Gate",
+                            "human_decision_recorded",
+                            "approval_package",
+                            data_source,
+                            audit_detail,
+                            "decision",
+                            prev_hash,
+                            entry_hash,
+                        ),
+                    )
+                conn.commit()
+        return stored, audit_record
+
     def list_decisions(self, package_id: str | None = None) -> list[dict[str, Any]]:
         with self._lock:
             with self._connect() as conn:

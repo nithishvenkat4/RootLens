@@ -87,8 +87,12 @@ class GeminiTeam:
         if self.api_key:
             try:
                 from google import genai
+                from google.genai import types
 
-                self.client = genai.Client(api_key=self.api_key)
+                self.client = genai.Client(
+                    api_key=self.api_key,
+                    http_options=types.HttpOptions(timeout=int(self.timeout_s * 1000)),
+                )
             except Exception as exc:
                 self.error = redact_secret(f"Gemini SDK initialization failed: {exc}", self.api_key)
 

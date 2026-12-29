@@ -10,13 +10,18 @@ Safety & honesty guarantees:
 - Never hardcodes production endpoints.
 - Never silently substitutes simulated telemetry when Prometheus is unavailable.
 - Never treats missing metrics as zero (preserved as None).
-- Records query timestamps and source identity on every observation.
+- Distinguishes three explicit connection states:
+  `connected` (all configured queries returned valid data),
+  `partial` (some queries returned data, others missing or failed),
+  `unavailable` (unconfigured, unreachable, or zero queries succeeded).
+- Records query timestamps, per-metric availability, and source identity.
 """
 
 from __future__ import annotations
 
 from collections import deque
 from datetime import datetime, timezone
+import math
 import os
 import threading
 from typing import Any
@@ -34,6 +39,26 @@ DEFAULT_PROMQL_QUERIES: dict[str, str] = {
     "db_connections_pct": '(pg_stat_activity_count / pg_settings_max_connections) * 100',
     "availability": 'up',
 }
+
+
+def _safe_float(raw: Any) -> float | None:
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(val) or math.isinf(val):
+        return None
+    return val
+
+
+def _extract_service_name(metric_labels: Any) -> str:
+    if not isinstance(metric_labels, dict):
+        return "prometheus-target"
+    for key in ("service", "app", "job", "exported_job", "instance"):
+        val = metric_labels.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return "prometheus-target"
 
 
 class PrometheusSource:
@@ -65,9 +90,11 @@ class PrometheusSource:
         self.lock = threading.RLock()
         self.tick = 0
         self.available = False
+        self.connection_state = "unavailable"
         self.last_error = ""
         self.last_query_at: str | None = None
         self.missing_metrics: list[str] = []
+        self.metric_availability: dict[str, str] = {k: "unknown" for k in self.queries}
 
         if not self.url:
             self.last_error = "PROMETHEUS_URL is not configured."
@@ -104,8 +131,10 @@ class PrometheusSource:
             if verify_tls is not None:
                 self.verify_tls = bool(verify_tls)
             self.available = False
+            self.connection_state = "unavailable"
             self.last_error = "" if self.url else "PROMETHEUS_URL is not configured."
             self.missing_metrics = []
+            self.metric_availability = {k: "unknown" for k in self.queries}
             self.events.append(
                 {
                     "timestamp": self.now(),
@@ -123,6 +152,9 @@ class PrometheusSource:
             self.logs.clear()
             self.events.clear()
             self.missing_metrics = []
+            self.metric_availability = {k: "unknown" for k in self.queries}
+            self.connection_state = "unavailable"
+            self.available = False
             self.tick = 0
             self.events.append(
                 {
@@ -140,13 +172,21 @@ class PrometheusSource:
             params={"query": promql},
             timeout=self.timeout_s,
             verify=self.verify_tls,
-            headers={"User-Agent": "RootLensAI/2.0 (Read-Only Prometheus Client)"},
+            headers={"User-Agent": "RootLensAI/2.1 (Read-Only Prometheus Client)"},
         )
         resp.raise_for_status()
         payload = resp.json()
+        if not isinstance(payload, dict):
+            raise ValueError("Malformed Prometheus response: expected JSON object.")
         if payload.get("status") != "success":
             raise ValueError(f"Prometheus query failed: {payload.get('error', 'unknown error')}")
-        return payload.get("data", {}).get("result", [])
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise ValueError("Malformed Prometheus response: missing 'data' object.")
+        result = data.get("result")
+        if not isinstance(result, list):
+            raise ValueError("Malformed Prometheus response: 'data.result' must be a list.")
+        return result
 
     def generate(self) -> None:
         now_ts = self.now()
@@ -155,34 +195,33 @@ class PrometheusSource:
             self.tick += 1
             if not self.url:
                 self.available = False
+                self.connection_state = "unavailable"
                 self.last_error = "PROMETHEUS_URL is not configured."
+                self.metric_availability = {k: "unconfigured" for k in self.queries}
                 return
 
         per_service: dict[str, dict[str, Any]] = {}
         missing: list[str] = []
-        any_success = False
+        metric_state: dict[str, str] = {}
+        metrics_with_data = 0
+        query_errors = 0
         first_error = ""
 
         for metric_name, promql in self.queries.items():
             try:
                 results = self._instant_query(promql)
-                any_success = True
-                if not results:
-                    missing.append(metric_name)
-                    continue
+                parsed_any = False
                 for sample in results:
-                    metric_labels = sample.get("metric", {})
-                    svc = str(
-                        metric_labels.get("service")
-                        or metric_labels.get("job")
-                        or metric_labels.get("instance")
-                        or "prometheus-target"
-                    )
+                    if not isinstance(sample, dict):
+                        continue
+                    svc = _extract_service_name(sample.get("metric"))
                     value_pair = sample.get("value")
                     if not isinstance(value_pair, list) or len(value_pair) < 2:
                         continue
-                    obs_epoch = float(value_pair[0])
-                    obs_val = float(value_pair[1])
+                    obs_epoch = _safe_float(value_pair[0])
+                    obs_val = _safe_float(value_pair[1])
+                    if obs_epoch is None or obs_val is None:
+                        continue
                     obs_ts = datetime.fromtimestamp(obs_epoch, tz=timezone.utc).isoformat(timespec="seconds")
                     entry = per_service.setdefault(
                         svc,
@@ -203,16 +242,30 @@ class PrometheusSource:
                         },
                     )
                     entry[metric_name] = round(obs_val, 3)
+                    parsed_any = True
+
+                if parsed_any:
+                    metric_state[metric_name] = "available"
+                    metrics_with_data += 1
+                else:
+                    metric_state[metric_name] = "missing"
+                    missing.append(metric_name)
             except (requests.RequestException, ValueError, TypeError) as exc:
+                query_errors += 1
+                metric_state[metric_name] = "error"
+                missing.append(metric_name)
                 if not first_error:
                     first_error = redact_secret(f"{type(exc).__name__}: {exc}")
-                missing.append(metric_name)
 
+        total_queries = len(self.queries)
         with self.lock:
-            if not any_success:
+            self.metric_availability = metric_state
+            self.missing_metrics = sorted(set(missing))
+
+            if metrics_with_data == 0:
                 self.available = False
-                self.last_error = first_error or "Prometheus server unreachable."
-                self.missing_metrics = sorted(set(missing))
+                self.connection_state = "unavailable"
+                self.last_error = first_error or "Prometheus returned no usable metric samples."
                 self.logs.append(
                     {
                         "timestamp": now_ts,
@@ -223,9 +276,13 @@ class PrometheusSource:
                 )
                 return
 
+            if metrics_with_data == total_queries and query_errors == 0:
+                self.connection_state = "connected"
+            else:
+                self.connection_state = "partial"
             self.available = True
-            self.last_error = ""
-            self.missing_metrics = sorted(set(missing))
+            self.last_error = first_error if query_errors > 0 else ""
+
             for svc, row in per_service.items():
                 avail = row.get("availability")
                 err = row.get("error_rate_pct")
@@ -241,14 +298,15 @@ class PrometheusSource:
                 )
                 self.history.append(row)
 
-            if self.missing_metrics:
+            if self.connection_state == "partial":
                 self.logs.append(
                     {
                         "timestamp": now_ts,
                         "service": "Prometheus",
                         "level": "WARNING",
                         "message": (
-                            f"Prometheus returned partial data; missing metrics: {', '.join(self.missing_metrics)}"
+                            f"Prometheus partial data ({metrics_with_data}/{total_queries} metrics); "
+                            f"missing/error: {', '.join(self.missing_metrics)}"
                         ),
                     }
                 )
@@ -270,6 +328,8 @@ class PrometheusSource:
                 "source_identity": self.source_identity,
                 "configured": bool(self.url),
                 "available": self.available,
+                "connection_state": self.connection_state,
+                "metric_availability": dict(self.metric_availability),
                 "last_error": self.last_error,
                 "last_query_at": self.last_query_at,
                 "missing_metrics": list(self.missing_metrics),

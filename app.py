@@ -279,8 +279,10 @@ with st.sidebar:
             prom_sim.configure(prom_url.strip())
             st.session_state.report = None
             st.session_state.approval_package = None
-        if prom_sim.available:
+        if prom_sim.connection_state == "connected":
             st.markdown('<span class="pill pill-green"><span class="dot"></span> Prometheus connected</span>', unsafe_allow_html=True)
+        elif prom_sim.connection_state == "partial":
+            st.markdown('<span class="pill pill-amber">◐ Prometheus partial</span>', unsafe_allow_html=True)
         else:
             st.markdown('<span class="pill pill-red">○ Prometheus unavailable</span>', unsafe_allow_html=True)
     else:
@@ -434,10 +436,15 @@ sim.generate()
 latest = pd.DataFrame(sim.latest())
 hist = pd.DataFrame(sim.history_list())
 status = sim.status()
-if is_prom and not status.get("available", False):
+if is_prom and status.get("connection_state") == "unavailable":
     st.error(
         f"Prometheus live monitoring unavailable: {status.get('last_error') or 'PROMETHEUS_URL not configured.'} "
         "RootLens will NOT silently substitute simulated telemetry."
+    )
+elif is_prom and status.get("connection_state") == "partial":
+    st.warning(
+        f"Prometheus partially available — missing/errored metric(s): {', '.join(status.get('missing_metrics', []))}. "
+        "Missing metrics are shown as N/A (never treated as zero)."
     )
 degraded = int((~latest["healthy"]).sum()) if not latest.empty else 0
 report = st.session_state.report
