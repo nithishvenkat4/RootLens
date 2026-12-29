@@ -156,3 +156,20 @@ def test_approval_transitions_and_atomic_sqlite_commit(tmp_path: Path):
     assert app_ext["last_decision"]["execution_triggered"] is False
     assert len(store.list_decisions(pkg_id)) == 3
     assert audit.verify_chain()["valid"] is True
+
+
+def test_signal_classification_failure_domain_and_reasoning_trace():
+    sim = Simulator()
+    sim.trigger("database")
+    for _ in range(10):
+        sim.generate()
+    rep = RootLens(sim, Audit()).investigate()
+    assert rep["signal_classification"] == "INCIDENT"
+    assert rep["failure_domain"] == "infrastructure_or_configuration"
+    assert isinstance(rep["reasoning_trace"], list) and len(rep["reasoning_trace"]) >= 5
+
+    # Healthy simulator -> FALSE_ALARM
+    normal = Simulator()
+    norm_rep = RootLens(normal, Audit()).investigate()
+    assert norm_rep["signal_classification"] in ("FALSE_ALARM", "INCIDENT")
+

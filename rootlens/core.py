@@ -915,16 +915,54 @@ class RootLens:
         )
 
         any_gemini = self.gemini is not None and any(v.get("_mode") == "gemini" for v in ai_analyses.values())
+        severity_val = (
+            "CRITICAL"
+            if any(a["severity"] == "CRITICAL" for a in anomalies)
+            else ("HIGH" if anomalies else "INFO")
+        )
+        # Signal triage: distinguish real incident, monitoring degradation, and false alarm
+        if not anomalies and not relevant_logs:
+            signal_classification = "FALSE_ALARM"
+        elif any(a["detection_method"] == "stale_data" for a in anomalies) and len(anomalies) == sum(
+            1 for a in anomalies if a["detection_method"] == "stale_data"
+        ):
+            signal_classification = "DEGRADED_MONITORING"
+        elif anomalies:
+            signal_classification = "INCIDENT"
+        else:
+            signal_classification = "FALSE_ALARM"
+
+        # Generic failure-domain classification aligned with platform failure classes
+        combined_sig = f"{final_root_cause} {txt} {evt}".lower()
+        if any(k in combined_sig for k in ("schema", "contract", "column mismatch")):
+            failure_domain = "schema_or_data_contract"
+        elif any(k in combined_sig for k in ("sql", "query error", "syntax error", "transform")):
+            failure_domain = "sql_or_transformation"
+        elif any(k in combined_sig for k in ("auth", "permission", "401", "403", "denied", "token")):
+            failure_domain = "auth_permissions_connectivity"
+        elif any(k in combined_sig for k in ("rate limit", "429", "http probe", "upstream", "endpoint")):
+            failure_domain = "api_rate_limit_dependency"
+        elif any(k in combined_sig for k in ("data quality", "null spike", "duplicate record")):
+            failure_domain = "data_quality_source_data"
+        elif any(k in combined_sig for k in ("pipeline", "etl", "dag", "ingestion")):
+            failure_domain = "data_pipeline"
+        elif any(k in combined_sig for k in ("gcp", "bigquery", "cloud run", "pubsub", "gcs")):
+            failure_domain = "cloud_service_degradation"
+        elif any(k in combined_sig for k in ("database", "connection pool", "memory", "cpu", "config", "stale")):
+            failure_domain = "infrastructure_or_configuration"
+        elif any(k in combined_sig for k in ("deployment", "regression", "exception", "release")):
+            failure_domain = "application_or_framework_defect"
+        else:
+            failure_domain = "unknown"
+
         report: dict[str, Any] = {
             "incident_id": incident_id,
             "detected_at": detected_at,
             "data_source": data_source,
             "source_identity": source_identity,
-            "severity": (
-                "CRITICAL"
-                if any(a["severity"] == "CRITICAL" for a in anomalies)
-                else ("HIGH" if anomalies else "INFO")
-            ),
+            "severity": severity_val,
+            "signal_classification": signal_classification,
+            "failure_domain": failure_domain,
             "root_cause": final_root_cause,
             "confidence_score": confidence,
             "confidence_note": "Heuristic evidence-strength score (0-100), NOT a calibrated probability.",
@@ -940,6 +978,16 @@ class RootLens:
             "contradicting_evidence": contradictions,
             "missing_evidence": sorted(set(missing_evidence))[:20],
             "evidence_register": evidence_register,
+            "reasoning_trace": [
+                {"step": idx + 1, "agent": s["agent"], "detail": s["detail"]}
+                for idx, s in enumerate([
+                    {"agent": "Monitoring Agent", "detail": f"Read {len(latest)} service snapshots from {data_source}."},
+                    {"agent": "Detection Agent", "detail": f"Signal={signal_classification}, anomalies={len(anomalies)}."},
+                    {"agent": "Domain Classifier", "detail": f"Classified failure_domain={failure_domain}."},
+                    {"agent": "Correlation Agent", "detail": f"Correlated {len(evidence_register)} evidence register item(s)."},
+                    {"agent": "Diagnosis Agent", "detail": f"Hypothesis='{final_root_cause}' (evidence_strength={confidence}%)."},
+                ])
+            ],
             "ai_agent_analyses": ai_analyses,
             "ai_mode": "Gemini live agents" if any_gemini else "Local fallback",
             "candidate_causes": candidate_payload,
