@@ -1,42 +1,250 @@
+"""RootLens AI FastAPI backend (Level 1 + Level 2, READ-ONLY).
+
+NOTE: All incident reports, approval packages, and audit logs are stored in
+in-memory Python objects for this hackathon prototype. Data resets on restart.
+
+SAFETY BOUNDARY:
+- EXECUTION_ENABLED is permanently False.
+- No endpoints exist to apply fixes, restart services, deploy code, execute
+  rollback, or update production infrastructure.
+- The decision endpoint records a human decision ONLY.
+"""
+
+from __future__ import annotations
+
 from fastapi import FastAPI, HTTPException
-from rootlens.core import Simulator, Audit, RootLens, SCENARIOS
+from fastapi.responses import PlainTextResponse, Response
+from pydantic import BaseModel, Field
+
+from rootlens.approval import (
+    DECISION_STATUSES,
+    EXECUTION_ENABLED,
+    ApprovalStore,
+    export_package_json,
+    export_package_markdown,
+    export_package_pdf,
+)
+from rootlens.core import Audit, RootLens, SCENARIOS, SERVICES, Simulator
 from rootlens.gemini_agents import GeminiTeam
-app=FastAPI(title="RootLens AI API",version="1.0")
-sim=Simulator(); audit=Audit(); latest_report=None
+from rootlens.remediation import RemediationOrchestrator
+
+app = FastAPI(
+    title="RootLens AI API",
+    version="2.0",
+    description=(
+        "Autonomous Incident Detection, Root Cause Intelligence and Safe Remediation Planning API. "
+        "READ-ONLY MODE: execution_enabled is permanently False. "
+        "All persistence (telemetry, incident reports, approval packages, audit trail) is in-memory "
+        "for this prototype and resets when the server restarts."
+    ),
+)
+
+sim = Simulator()
+audit = Audit()
+approval_store = ApprovalStore()
+incident_reports: dict[str, dict] = {}
+latest_report: dict | None = None
+latest_remediation_package: dict | None = None
+
+
+class HumanDecisionRequest(BaseModel):
+    decision: str = Field(
+        ...,
+        description=f"Human decision status. One of: {', '.join(DECISION_STATUSES)}",
+    )
+    reviewer: str = Field(default="Human Reviewer", min_length=1, max_length=120)
+    notes: str = Field(default="", max_length=2000)
+
+
+# ---- Existing Level 1 Endpoints (preserved) --------------------------------
+
 @app.get("/health")
-def health(): return {"status":"ok","project":"RootLens AI"}
+def health():
+    return {
+        "status": "ok",
+        "project": "RootLens AI",
+        "version": "2.0",
+        "read_only": True,
+        "execution_enabled": EXECUTION_ENABLED,
+        "persistence": "in-memory prototype",
+    }
+
+
 @app.get("/api/metrics/current")
-def current(): return sim.latest()
+def current():
+    return sim.latest()
+
+
 @app.get("/api/metrics/history")
-def history(): return sim.history_list()
+def history():
+    return sim.history_list()
+
+
 @app.get("/api/services")
-def services(): return ["API Gateway","Authentication","Checkout","Database","Payment"]
+def services():
+    return list(SERVICES)
+
+
 @app.get("/api/incidents")
-def incidents(): return [{"id":"SIM-"+sim.status()["scenario"],**sim.status()}]
+def incidents():
+    return [{"id": "SIM-" + sim.status()["scenario"], **sim.status()}]
+
+
 @app.get("/api/incidents/{incident_id}")
-def incident(incident_id:str): return {"id":incident_id,"status":sim.status(),"metrics":sim.latest()}
+def incident(incident_id: str):
+    return {"id": incident_id, "status": sim.status(), "metrics": sim.latest()}
+
+
 @app.post("/api/incidents/{incident_id}/investigate")
-def investigate(incident_id:str):
+def investigate(incident_id: str):
     global latest_report
-    latest_report=RootLens(sim,audit,gemini=GeminiTeam()).investigate()
-    return latest_report
+    report = RootLens(sim, audit, gemini=GeminiTeam()).investigate()
+    latest_report = report
+    incident_reports[report["incident_id"]] = report
+    return report
+
+
 @app.get("/api/investigations/latest")
 def investigation():
-    if latest_report is None: raise HTTPException(404,"No investigation yet")
+    if latest_report is None:
+        raise HTTPException(404, "No investigation yet")
     return latest_report
+
+
 @app.get("/api/audit")
-def get_audit(): return audit.list()
+def get_audit():
+    return audit.list()
+
+
 @app.get("/api/simulator/status")
-def status(): return sim.status()
-@app.post("/api/simulator/trigger/{scenario}")
-def trigger(scenario:str):
-    if scenario not in SCENARIOS: raise HTTPException(400,"Use database, memory or deployment")
-    sim.trigger(scenario)
-    for _ in range(8): sim.generate()
+def status():
     return sim.status()
+
+
+@app.post("/api/simulator/trigger/{scenario}")
+def trigger(scenario: str):
+    if scenario not in SCENARIOS:
+        raise HTTPException(400, "Use database, memory or deployment")
+    sim.trigger(scenario)
+    for _ in range(8):
+        sim.generate()
+    return sim.status()
+
+
 @app.post("/api/simulator/reset")
-def reset(): sim.reset(); return sim.status()
+def reset():
+    sim.reset()
+    return sim.status()
+
+
 @app.get("/api/reports/latest")
 def report():
-    if latest_report is None: raise HTTPException(404,"No report yet")
+    if latest_report is None:
+        raise HTTPException(404, "No report yet")
     return latest_report
+
+
+# ---- New Level 2 Endpoints (READ-ONLY / RECOMMENDATION ONLY) ---------------
+
+@app.post("/api/incidents/{incident_id}/remediation-plan")
+def generate_remediation_plan(incident_id: str):
+    """Run all 6 Level 2 specialist agents for a completed Level 1 incident report.
+
+    Always stops at PENDING_HUMAN_APPROVAL with execution_enabled=False.
+    """
+    global latest_remediation_package
+    target = incident_reports.get(incident_id)
+    if target is None:
+        if latest_report is not None and latest_report.get("incident_id") == incident_id:
+            target = latest_report
+        else:
+            raise HTTPException(
+                404,
+                f"No completed Level 1 incident report found for incident_id '{incident_id}'. "
+                "Run POST /api/incidents/{id}/investigate first.",
+            )
+    orchestrator = RemediationOrchestrator(
+        audit=audit,
+        gemini=GeminiTeam(),
+        approval_store=approval_store,
+    )
+    try:
+        pkg = orchestrator.run(target)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    latest_remediation_package = pkg
+    return pkg
+
+
+@app.get("/api/remediation/latest")
+def remediation_latest():
+    pkg = approval_store.latest()
+    if pkg is None:
+        raise HTTPException(404, "No remediation plan generated yet")
+    return pkg
+
+
+@app.get("/api/approval/latest")
+def approval_latest():
+    pkg = approval_store.latest()
+    if pkg is None:
+        raise HTTPException(404, "No approval package generated yet")
+    return pkg
+
+
+@app.get("/api/approval/{package_id}")
+def approval_by_id(package_id: str):
+    pkg = approval_store.get(package_id)
+    if pkg is None:
+        raise HTTPException(404, f"Approval package '{package_id}' not found")
+    return pkg
+
+
+@app.post("/api/approval/{package_id}/decision")
+def record_approval_decision(package_id: str, payload: HumanDecisionRequest):
+    """Record a human decision ONLY. Never executes any infrastructure or remediation action."""
+    try:
+        updated = approval_store.record_decision(
+            package_id=package_id,
+            decision=payload.decision,
+            reviewer=payload.reviewer,
+            notes=payload.notes,
+            audit=audit,
+        )
+    except KeyError as exc:
+        raise HTTPException(404, str(exc))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return updated
+
+
+@app.get("/api/approval/{package_id}/export/{fmt}")
+def export_approval_package(package_id: str, fmt: str):
+    pkg = approval_store.get(package_id)
+    if pkg is None:
+        raise HTTPException(404, f"Approval package '{package_id}' not found")
+    norm_fmt = fmt.lower().strip()
+    if norm_fmt == "json":
+        return Response(
+            content=export_package_json(pkg),
+            media_type="application/json",
+            headers={"Content-Disposition": f'attachment; filename="{package_id}.json"'},
+        )
+    if norm_fmt in ("md", "markdown"):
+        return PlainTextResponse(
+            content=export_package_markdown(pkg),
+            media_type="text/markdown",
+            headers={"Content-Disposition": f'attachment; filename="{package_id}.md"'},
+        )
+    if norm_fmt == "pdf":
+        return Response(
+            content=export_package_pdf(pkg),
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'attachment; filename="{package_id}.pdf"'},
+        )
+    raise HTTPException(400, "Unsupported format. Use json, md, or pdf.")
+
+
+@app.get("/api/remediation/audit")
+def remediation_audit():
+    return audit.list_remediation()

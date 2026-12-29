@@ -1,6 +1,14 @@
 import json, os, re
 from typing import Any
 
+def redact_secret(text: str, secret: str = "") -> str:
+    """Ensure API keys never leak into error messages, logs, UI or exported reports."""
+    out = str(text or "")
+    if secret and len(secret) >= 6:
+        out = out.replace(secret, "[REDACTED]")
+    out = re.sub(r"AIza[0-9A-Za-z_\-]{20,}", "[REDACTED_KEY]", out)
+    return out
+
 class GeminiTeam:
     """Evidence-grounded specialist agents powered by the official Google Gen AI SDK."""
     def __init__(self, api_key=None, model=None):
@@ -13,7 +21,7 @@ class GeminiTeam:
                 from google import genai
                 self.client = genai.Client(api_key=self.api_key)
             except Exception as exc:
-                self.error = f"Gemini SDK initialization failed: {exc}"
+                self.error = redact_secret(f"Gemini SDK initialization failed: {exc}", self.api_key)
 
     @property
     def available(self):
@@ -55,7 +63,7 @@ Required output: a JSON object with concise, evidence-grounded findings.
             return parsed
         except Exception as exc:
             return {**fallback, "_mode": "local_fallback", "_agent": agent_name,
-                    "_reason": f"Gemini request failed: {exc}"}
+                    "_reason": redact_secret(f"Gemini request failed: {exc}", self.api_key)}
 
     def metrics_agent(self, evidence):
         return self._ask("Metrics Investigation Agent",

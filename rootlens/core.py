@@ -3,6 +3,20 @@ from collections import deque
 import random, threading
 
 SERVICES=["API Gateway","Authentication","Checkout","Database","Payment"]
+SERVICE_DEPENDENCIES={
+    "API Gateway":["Authentication","Checkout"],
+    "Authentication":["Database"],
+    "Checkout":["Database","Payment"],
+    "Payment":["Database"],
+    "Database":[],
+}
+SERVICE_BUSINESS_FUNCTIONS={
+    "API Gateway":"External request routing, ingress traffic handling, and API access.",
+    "Authentication":"User sign-in, session validation, and identity verification.",
+    "Checkout":"Order validation, cart confirmation, and checkout transaction workflow.",
+    "Database":"Primary persistent state storage and transactional query handling.",
+    "Payment":"Payment authorization and transaction settlement integration.",
+}
 SCENARIOS={"database":"Database connection exhaustion","memory":"Memory pressure / possible leak","deployment":"Faulty application deployment"}
 BASE={"cpu_pct":45,"memory_pct":65,"latency_ms":250,"error_rate_pct":2,"db_connections_pct":65}
 LIMIT={"cpu_pct":85,"memory_pct":85,"latency_ms":700,"error_rate_pct":8,"db_connections_pct":90}
@@ -64,17 +78,36 @@ class Simulator:
 
 class Audit:
     def __init__(self): self.rows=deque(maxlen=2000)
-    def add(self,agent,operation,source,detail=""):
-        self.rows.append({"timestamp":datetime.now(timezone.utc).isoformat(timespec="seconds"),"agent":agent,
-          "operation":operation,"source":source,"detail":detail,"read_only":True})
+    def add(self,agent,operation,source,detail="",incident_id="",category="investigation"):
+        if category == "execution":
+            raise ValueError("Execution operations are permanently disabled in RootLens AI.")
+        self.rows.append({
+          "timestamp":datetime.now(timezone.utc).isoformat(timespec="seconds"),
+          "agent":agent,
+          "operation":operation,
+          "incident_id":incident_id,
+          "source":source,
+          "detail":detail,
+          "category":category,
+          "read_only":True
+        })
     def list(self): return list(self.rows)
+    def list_by_incident(self,incident_id):
+        return [r for r in self.rows if r.get("incident_id")==incident_id]
+    def list_remediation(self):
+        return [r for r in self.rows if r.get("category") in ("recommendation","decision","governance")]
 
 class RootLens:
     def __init__(self,sim,audit,gemini=None):
         self.sim=sim; self.audit=audit; self.gemini=gemini
     def investigate(self):
+        incident_id="INC-"+datetime.now(timezone.utc).strftime("%H%M%S%f")[:10]
+        detected_at=datetime.now(timezone.utc).isoformat(timespec="seconds")
+        self.audit.add("Investigation Orchestrator","level1_investigation_started","telemetry",
+                       "Read-only Level 1 investigation started",incident_id=incident_id,category="investigation")
         latest=self.sim.latest()
-        self.audit.add("Monitoring Agent","read_latest_snapshot","telemetry",f"{len(latest)} services")
+        self.audit.add("Monitoring Agent","read_latest_snapshot","telemetry",f"{len(latest)} services",
+                       incident_id=incident_id,category="read")
         anomalies=[]
         for r in latest:
             for m,limit in LIMIT.items():
@@ -83,19 +116,24 @@ class RootLens:
                     anomalies.append({"service":r["service"],"metric":m,"value":v,"baseline":BASE[m],
                       "deviation":round(v-BASE[m],2),"severity":"CRITICAL" if v>=limit*1.15 else "HIGH",
                       "timestamp":r["timestamp"]})
-        self.audit.add("Detection Agent","analyze_thresholds","telemetry",f"{len(anomalies)} anomalies")
+        self.audit.add("Detection Agent","analyze_thresholds","telemetry",f"{len(anomalies)} anomalies",
+                       incident_id=incident_id,category="read")
         hist=self.sim.history_list(); logs=self.sim.log_list(); events=self.sim.event_list()
-        self.audit.add("Metrics Agent","query_metric_history","telemetry","Read historical metric samples")
+        self.audit.add("Metrics Agent","query_metric_history","telemetry","Read historical metric samples",
+                       incident_id=incident_id,category="read")
         metric_findings=[f'{a["service"]}: {a["metric"]}={a["value"]} (baseline {a["baseline"]})' for a in anomalies]
         # Trend check for memory growth.
         for svc in ("Checkout","Database","API Gateway"):
             rows=[x for x in hist if x["service"]==svc]
             if len(rows)>8 and rows[-1]["memory_pct"]-rows[-8]["memory_pct"]>20:
                 metric_findings.append(f"{svc}: sustained memory growth from {rows[-8]['memory_pct']}% to {rows[-1]['memory_pct']}%.")
-        self.audit.add("Logs Agent","search_error_patterns","application_logs","Read recent warning/error logs")
+        self.audit.add("Logs Agent","search_error_patterns","application_logs","Read recent warning/error logs",
+                       incident_id=incident_id,category="read")
         relevant=[x for x in logs[-250:] if x["level"] in ("ERROR","CRITICAL","WARNING")]
-        self.audit.add("Events Agent","inspect_event_history","platform_events","Read recorded events")
-        self.audit.add("Correlation Agent","correlate_observations","evidence_bundle","Timestamp and pattern correlation")
+        self.audit.add("Events Agent","inspect_event_history","platform_events","Read recorded events",
+                       incident_id=incident_id,category="read")
+        self.audit.add("Correlation Agent","correlate_observations","evidence_bundle","Timestamp and pattern correlation",
+                       incident_id=incident_id,category="investigation")
         txt=" ".join(x["message"].lower() for x in relevant)
         evt=" ".join(x["message"].lower() for x in events)
 
@@ -117,7 +155,8 @@ class RootLens:
             ai_analyses["events"]=self.gemini.events_agent({"events":events[-30:]})
             for key, label in (("metrics","Metrics Investigation Agent"),("logs","Log Investigation Agent"),("events","Event Investigation Agent")):
                 self.audit.add(label,"llm_evidence_interpretation" if ai_analyses[key].get("_mode")=="gemini" else "local_fallback",
-                               "bounded_evidence_bundle",ai_analyses[key].get("_mode","unknown"))
+                               "bounded_evidence_bundle",ai_analyses[key].get("_mode","unknown"),
+                               incident_id=incident_id,category="investigation")
         scores={"Database connection pool exhaustion":0,"Memory pressure / possible memory leak":0,"Application regression associated with recent deployment":0}
         names={a["metric"] for a in anomalies}
         if "db_connections_pct" in names: scores["Database connection pool exhaustion"]+=35
@@ -137,12 +176,14 @@ class RootLens:
                                "relevant_logs":relevant[-30:],"events":events[-30:]}
             ai_analyses["correlation"]=self.gemini.correlation_agent(correlation_input)
             self.audit.add("Cross-source Correlation Agent","llm_cross_source_reasoning" if ai_analyses["correlation"].get("_mode")=="gemini" else "local_fallback",
-                           "bounded_evidence_bundle",ai_analyses["correlation"].get("_mode","unknown"))
+                           "bounded_evidence_bundle",ai_analyses["correlation"].get("_mode","unknown"),
+                           incident_id=incident_id,category="investigation")
             diagnosis_input={"candidate_causes":candidate_payload,"evidence":evidence_ids,
                              "anomalies":anomalies,"correlation":ai_analyses["correlation"]}
             ai_analyses["diagnosis"]=self.gemini.diagnosis_agent(diagnosis_input)
             self.audit.add("Root Cause Diagnosis Agent","llm_hypothesis_selection" if ai_analyses["diagnosis"].get("_mode")=="gemini" else "local_fallback",
-                           "bounded_evidence_bundle",ai_analyses["diagnosis"].get("_mode","unknown"))
+                           "bounded_evidence_bundle",ai_analyses["diagnosis"].get("_mode","unknown"),
+                           incident_id=incident_id,category="investigation")
         cause,raw=ranked[0]
         if self.gemini is not None and ai_analyses.get("diagnosis",{}).get("_mode")=="gemini":
             proposed=ai_analyses["diagnosis"].get("selected_cause")
@@ -159,17 +200,24 @@ class RootLens:
                 (["Checkout","API Gateway"] if raw>=25 else []),
                 "supporting_evidence":evidence[:20],"anomalies":anomalies})
             self.audit.add("Incident Reporting Agent","llm_report_generation" if ai_analyses["report"].get("_mode")=="gemini" else "local_fallback",
-                           "validated_incident_evidence",ai_analyses["report"].get("_mode","unknown"))
+                           "validated_incident_evidence",ai_analyses["report"].get("_mode","unknown"),
+                           incident_id=incident_id,category="investigation")
         contradictions=[]
         if raw<35: contradictions.append("Evidence is weak; treat the leading hypothesis as uncertain.")
         if len(ranked)>1 and ranked[1][1]>raw-12: contradictions.append("A competing hypothesis has a similar evidence score.")
         if not evidence: contradictions.append("No strong supporting evidence was collected.")
-        self.audit.add("Diagnosis Agent","rank_root_cause_hypotheses","evidence_bundle",cause)
-        self.audit.add("Reporting Agent","generate_report","evidence_bundle","Generated structured report")
-        return {"incident_id":"INC-"+datetime.now(timezone.utc).strftime("%H%M%S"),
-          "detected_at":datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        final_root_cause=cause if raw>=25 else "Insufficient evidence to determine root cause"
+        self.audit.add("Diagnosis Agent","rank_root_cause_hypotheses","evidence_bundle",final_root_cause,
+                       incident_id=incident_id,category="investigation")
+        self.audit.add("Reporting Agent","generate_report","evidence_bundle","Generated structured report",
+                       incident_id=incident_id,category="investigation")
+        self.audit.add("Investigation Orchestrator","level1_diagnosis_completed","evidence_bundle",
+                       f"{final_root_cause} (score={confidence if raw>=25 else min(confidence,35)}%)",
+                       incident_id=incident_id,category="investigation")
+        return {"incident_id":incident_id,
+          "detected_at":detected_at,
           "severity":"CRITICAL" if any(a["severity"]=="CRITICAL" for a in anomalies) else ("HIGH" if anomalies else "INFO"),
-          "root_cause":cause if raw>=25 else "Insufficient evidence to determine root cause",
+          "root_cause":final_root_cause,
           "confidence_score":confidence if raw>=25 else min(confidence,35),
           "confidence_note":"Heuristic evidence-strength score, not a calibrated probability.",
           "affected_components":["Database","Checkout","API Gateway"] if cause.startswith("Database") else (["Checkout","API Gateway"] if raw>=25 else []),
